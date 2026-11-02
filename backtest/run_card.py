@@ -11,6 +11,18 @@ from typing import Any, Mapping, Sequence
 
 
 SCHEMA_VERSION = "0.1"
+
+# Engine capability marker. Old engine versions silently ignore
+# `rebalance_mode="delta"` (extra="allow" in the config schema), which makes a
+# target-weight portfolio backtest run under legacy open/close/flip semantics
+# and still exit 0. Callers (e.g. trading-server BacktestService) must check
+# this field before trusting an ETF_ALLOCATION result.
+ENGINE_CAPABILITIES = {
+    "delta_rebalance": True,
+    "rebalance_events_csv": True,
+    "capability_version": "delta-1",
+}
+
 BACKTEST_SUMMARY_KEYS = (
     "codes",
     "start_date",
@@ -19,6 +31,8 @@ BACKTEST_SUMMARY_KEYS = (
     "engine",
     "initial_cash",
     "source",
+    "rebalance_mode",
+    "engine_version",
 )
 
 
@@ -63,6 +77,7 @@ def write_run_card(
         "run_dir": str(run_dir),
         "backtest": _backtest_summary(config),
         "reproducibility": reproducibility,
+        "engine_capabilities": ENGINE_CAPABILITIES,
         "data_sources": list(data_sources or []),
         "metrics": _scalar_metrics(metrics),
         "warnings": list(warnings or []),

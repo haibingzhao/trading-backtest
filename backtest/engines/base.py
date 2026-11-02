@@ -4,6 +4,17 @@ All market engines inherit from BaseEngine and override market-rule methods.
 The shared run_backtest() handles: data loading → signal generation →
 pre-compute target weights (with optimizer) → bar-by-bar execution with
 market rule enforcement → metrics → artifacts.
+
+Rebalance semantics (config ``rebalance_mode``):
+  - "signal" (default): a signal value only decides direction. Positions are
+    opened on flat→non-zero, closed on non-zero→flat/flip; same-direction
+    weight changes produce no trade.
+  - "delta": the signal value is the target portfolio weight. Same-direction
+    weight changes trade the share delta, subject to the no-trade band
+    (``max(no_trade_band_pct * equity, one lot value)`` capped at
+    ``no_trade_band_max_pct * equity``). Designed for target-weight
+    portfolio strategies (e.g. ETF allocation) where weights are computed
+    outside the engine.
 """
 
 from __future__ import annotations
@@ -15,6 +26,7 @@ import re as _re
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -270,6 +282,12 @@ class BaseEngine(ABC):
         self.capital: float = self.initial_capital
         self.positions: Dict[str, Position] = {}
         self.trades: List[TradeRecord] = []
+        # Delta-mode adjustment events (both buys and sells). Kept separate
+        # from `trades` because TradeRecord models a complete round trip: a
+        # partial increase is folded into the weighted-average position and
+        # therefore has no standalone trade row. Turnover / trade-count
+        # metrics must read this list, not `trades`.
+        self.rebalance_events: List[Dict[str, Any]] = []
         self.equity_snapshots: List[EquitySnapshot] = []
         self._bar_idx: int = 0
         self._active_symbol: str = ""  # set by _rebalance/_close_position for subclass use
@@ -280,6 +298,20 @@ class BaseEngine(ABC):
         if stop_rules_cfg:
             from backtest.stop_rules import parse_stop_rules_config
             self._stop_rules = parse_stop_rules_config(stop_rules_cfg)
+
+        # Rebalance semantics:
+        #   "signal" (default) — legacy behaviour: only open / close / flip.
+        #     Same-direction weight changes produce no trade.
+        #   "delta" — adjust an existing same-direction position toward the
+        #     target weight, subject to the no-trade band below. Used by
+        #     target-weight portfolio strategies (e.g. ETF allocation) where
+        #     the signal value IS the desired portfolio weight.
+        self.rebalance_mode: str = config.get("rebalance_mode", "signal")
+        # No-trade band for delta mode, in notional terms:
+        #   max(no_trade_band_pct * equity, one lot value),
+        #   capped at no_trade_band_max_pct * equity.
+        self.no_trade_band_pct: float = float(config.get("no_trade_band_pct", 0.02))
+        self.no_trade_band_max_pct: float = float(config.get("no_trade_band_max_pct", 0.05))
 
     # ── Market rule interface (subclass must implement) ──
 
@@ -307,6 +339,22 @@ class BaseEngine(ABC):
         Returns:
             Rounded size.
         """
+
+    def min_lot(self, symbol: str, price: float) -> float:
+        """Smallest tradable size increment for this market.
+
+        Used by the delta rebalance mode to derive the one-lot notional for
+        the no-trade band. Markets with lot rounding (A-shares: 100 shares)
+        override this.
+
+        Args:
+            symbol: Instrument identifier (routing key for composite engine).
+            price: Current price.
+
+        Returns:
+            Minimum lot size in shares / contracts / units.
+        """
+        return 1.0
 
     @abstractmethod
     def calc_commission(self, size: float, price: float, direction: int, is_open: bool) -> float:
@@ -675,6 +723,10 @@ class BaseEngine(ABC):
                     self._close_position(symbol, price, ts, "signal")
                 else:
                     return  # blocked (e.g. limit-down can't sell)
+            elif self.rebalance_mode == "delta":
+                # Same direction: adjust position size toward the target weight.
+                self._adjust_position(symbol, target_weight, bar, ts, equity)
+                return
 
         # Open new if target non-zero and no remaining position
         if target_dir != 0 and symbol not in self.positions:
@@ -720,6 +772,227 @@ class BaseEngine(ABC):
                 entry_bar_idx=self._bar_idx,
                 entry_commission=comm,
             )
+
+    # ── Delta rebalance (rebalance_mode="delta") ──
+
+    def _no_trade_band(self, equity: float, symbol: str, price: float) -> float:
+        """No-trade band in notional terms for delta rebalancing.
+
+        ``max(no_trade_band_pct * equity, one lot value)`` capped at
+        ``no_trade_band_max_pct * equity`` — an amount-based band, so it stays
+        meaningful for small accounts where a single lot of a high-priced
+        instrument can exceed a pure percentage threshold.
+
+        Args:
+            equity: Current total equity (pre-trade).
+            symbol: Instrument identifier (lot-size routing).
+            price: Current execution price.
+
+        Returns:
+            Band threshold in currency units. A size delta whose notional
+            value is <= this threshold is not traded.
+        """
+        if equity <= 0 or price <= 0:
+            return 0.0
+        lot_value = self.min_lot(symbol, price) * price
+        band = max(equity * self.no_trade_band_pct, lot_value)
+        return min(band, equity * self.no_trade_band_max_pct)
+
+    def _adjust_position(
+        self,
+        symbol: str,
+        target_weight: float,
+        bar: pd.Series,
+        ts: pd.Timestamp,
+        equity: float,
+    ) -> None:
+        """Delta mode: move a same-direction position toward *target_weight*.
+
+        Trades only when the size delta exceeds the no-trade band (see
+        :meth:`_no_trade_band`). Reductions (long sell / short cover) realise
+        PnL and emit a TradeRecord with ``exit_reason="rebalance"``; increases
+        grow the position at a weighted-average entry price.
+
+        T+1 note: a partial increase keeps the position's original
+        ``entry_time``, so shares added today inherit the original entry date
+        for same-day sell checks. With the runner's next-bar-open semantics
+        two target changes can never execute on the same bar, so this cannot
+        occur in practice for daily rebalances.
+
+        Args:
+            symbol: Instrument identifier.
+            target_weight: Desired portfolio weight for this symbol.
+            bar: Current bar (execution price source).
+            ts: Current bar timestamp.
+            equity: Current total equity (pre-trade).
+        """
+        pos = self.positions.get(symbol)
+        if pos is None or equity <= 0:
+            return
+
+        open_price = float(bar.get("open", bar.get("close", 0)))
+        if open_price <= 0:
+            return
+
+        # Reductions execute against the close-side price, increases against
+        # the open-side price (mirrors _rebalance's close/open paths).
+        reduce_price = self.apply_slippage(open_price, -pos.direction)
+        increase_price = self.apply_slippage(open_price, pos.direction)
+
+        target_notional = abs(target_weight) * equity * self.default_leverage
+        target_size = self.round_size(
+            self._calc_raw_size(symbol, target_notional, increase_price), increase_price,
+        )
+        delta = target_size - pos.size
+
+        lot = self.min_lot(symbol, open_price)
+        if abs(delta) < lot:
+            return
+        if abs(delta) * open_price <= self._no_trade_band(equity, symbol, open_price):
+            return
+
+        if delta < 0:
+            size = self.round_size(-delta, reduce_price)
+            if size <= 0:
+                return
+            if not self.can_execute(symbol, 0, bar):
+                return  # blocked (e.g. limit-down can't sell)
+            traded = self._partial_reduce(symbol, size, reduce_price, ts)
+            side = "sell" if pos.direction == 1 else "buy"
+            price = reduce_price
+        else:
+            size = self.round_size(delta, increase_price)
+            if size <= 0:
+                return
+            if not self.can_execute(symbol, pos.direction, bar):
+                return  # blocked (e.g. limit-up can't buy)
+            traded = self._partial_increase(symbol, size, increase_price, ts)
+            side = "buy" if pos.direction == 1 else "sell"
+            price = increase_price
+
+        if traded > 0:
+            self._record_rebalance_event(
+                symbol, side, traded, price, ts, abs(target_weight),
+            )
+
+    def _record_rebalance_event(
+        self,
+        symbol: str,
+        side: str,
+        size: float,
+        price: float,
+        ts: pd.Timestamp,
+        target_weight: float,
+    ) -> None:
+        """Append one executed delta adjustment (buy OR sell).
+
+        ``size`` is the *actually executed* size, after cash/lot scaling in
+        :meth:`_partial_increase`. This is deliberately not a TradeRecord:
+        trade rows carry realised PnL and would double count a partial buy.
+        """
+        self.rebalance_events.append({
+            "timestamp": str(ts.date()) if hasattr(ts, "date") else str(ts),
+            "code": symbol,
+            "side": side,
+            "price": round(price, 4),
+            "qty": round(size, 6),
+            "notional": round(size * price, 2),
+            "target_weight": round(target_weight, 6),
+            "reason": "rebalance",
+        })
+
+    def _partial_reduce(
+        self, symbol: str, size: float, price: float, ts: pd.Timestamp,
+    ) -> float:
+        """Reduce an open position by *size* units; realise PnL, record trade.
+
+        Emits a TradeRecord covering only the reduced portion. Entry
+        commission is pro-rated to the sold size; the remainder stays with
+        the position so total commission is conserved across partial exits.
+
+        Returns the executed size (0.0 if nothing was done).
+        """
+        pos = self.positions.get(symbol)
+        if pos is None or size <= 0 or size > pos.size:
+            return 0.0
+
+        exit_comm = self.calc_commission(size, price, pos.direction, is_open=False)
+        pnl = self._calc_pnl(symbol, pos.direction, size, pos.entry_price, price)
+        margin_sold = self._calc_margin(symbol, size, pos.entry_price, pos.leverage)
+        pnl_pct = pnl / margin_sold * 100 if margin_sold > 1e-9 else 0.0
+        holding_bars = max(self._bar_idx - pos.entry_bar_idx, 0)
+        entry_comm_sold = pos.entry_commission * (size / pos.size)
+
+        self.capital += margin_sold + pnl - exit_comm
+
+        remaining = pos.size - size
+        if remaining > 1e-9:
+            self.positions[symbol] = replace(
+                pos,
+                size=remaining,
+                entry_commission=pos.entry_commission - entry_comm_sold,
+            )
+        else:
+            self.positions.pop(symbol, None)
+
+        self.trades.append(TradeRecord(
+            symbol=symbol,
+            direction=pos.direction,
+            entry_price=pos.entry_price,
+            exit_price=price,
+            entry_time=pos.entry_time,
+            exit_time=ts,
+            size=size,
+            leverage=pos.leverage,
+            pnl=pnl,
+            pnl_pct=pnl_pct,
+            exit_reason="rebalance",
+            holding_bars=holding_bars,
+            commission=entry_comm_sold + exit_comm,
+        ))
+        return size
+
+    def _partial_increase(
+        self, symbol: str, size: float, price: float, ts: pd.Timestamp,
+    ) -> float:
+        """Increase an open position by *size* units at a weighted-average entry.
+
+        Capital check mirrors the open path: the size is scaled down to what
+        free cash allows when margin + commission exceed it. Returns the
+        actually executed size (0.0 if nothing was done).
+        """
+        pos = self.positions.get(symbol)
+        if pos is None or size <= 0:
+            return 0.0
+
+        leverage = self.default_leverage
+        comm = self.calc_commission(size, price, pos.direction, is_open=True)
+        margin = self._calc_margin(symbol, size, price, leverage)
+
+        # Capital check — reduce if insufficient
+        if margin + comm > self.capital:
+            available = self.capital - comm
+            if available <= 0:
+                return 0.0
+            size = self.round_size(
+                self._calc_raw_size(symbol, available * leverage, price), price,
+            )
+            if size <= 0:
+                return 0.0
+            margin = self._calc_margin(symbol, size, price, leverage)
+            comm = self.calc_commission(size, price, pos.direction, is_open=True)
+
+        self.capital -= (margin + comm)
+
+        total_size = pos.size + size
+        avg_entry = (pos.size * pos.entry_price + size * price) / total_size
+        self.positions[symbol] = replace(
+            pos,
+            size=total_size,
+            entry_price=avg_entry,
+            entry_commission=pos.entry_commission + comm,
+        )
+        return size
 
     def _close_position(
         self,
@@ -816,7 +1089,14 @@ class BaseEngine(ABC):
             # Determine target direction
             target_dir = 1 if last_signal > 1e-9 else (-1 if last_signal < -1e-9 else 0)
 
+            # Estimated target size (based on target weight and equity)
+            target_notional = abs(last_signal) * end_equity * self.default_leverage
+            est_size = self.round_size(
+                self._calc_raw_size(code, target_notional, ref_price), ref_price
+            ) if ref_price > 0 and target_dir != 0 else 0.0
+
             # Determine action
+            adjust_fields: Dict[str, Any] = {}
             if current_dir == 0 and target_dir == 0:
                 action = "wait"  # no position, no signal → stay flat
             elif current_dir == 0 and target_dir != 0:
@@ -825,14 +1105,24 @@ class BaseEngine(ABC):
                 action = "close"
             elif current_dir == target_dir:
                 action = "hold"  # same direction, maintain
+                if self.rebalance_mode == "delta":
+                    # Delta mode: same direction can still mean a size change.
+                    delta_size = est_size - current_size
+                    band = (
+                        self._no_trade_band(end_equity, code, ref_price)
+                        if ref_price > 0 else 0.0
+                    )
+                    if (
+                        abs(delta_size) >= self.min_lot(code, ref_price)
+                        and abs(delta_size) * ref_price > band
+                    ):
+                        action = "adjust"
+                        adjust_fields = {
+                            "delta_size": round(delta_size, 6),
+                            "delta_notional": round(abs(delta_size) * ref_price, 2),
+                        }
             else:
                 action = "switch"  # direction reversal
-
-            # Estimated target size (based on target weight and equity)
-            target_notional = abs(last_signal) * end_equity * self.default_leverage
-            est_size = self.round_size(
-                self._calc_raw_size(code, target_notional, ref_price), ref_price
-            ) if ref_price > 0 and target_dir != 0 else 0.0
 
             order_entry: Dict[str, Any] = {
                 "symbol": code,
@@ -846,6 +1136,7 @@ class BaseEngine(ABC):
                 "estimated_size": round(est_size, 6),
                 "reference_price": round(ref_price, 4),
             }
+            order_entry.update(adjust_fields)
             orders.append(order_entry)
 
         if not orders:
@@ -887,7 +1178,7 @@ class BaseEngine(ABC):
         for name in ("equity.csv", "positions.csv", "trades.csv", "metrics.csv",
                      "chart_data.json", "report.html", "validation.json",
                      "rolling_monitor.json", "lot_size_impact.json",
-                     "next_order.json"):
+                     "next_order.json", "rebalance_events.csv"):
             (out / name).unlink(missing_ok=True)
 
         # OHLCV per symbol
@@ -946,6 +1237,16 @@ class BaseEngine(ABC):
 
         trade_cols = ["timestamp", "code", "side", "price", "qty", "reason", "pnl", "holding_days", "return_pct"]
         pd.DataFrame(trade_rows or [], columns=trade_cols).to_csv(out / "trades.csv", index=False)
+
+        # Delta-mode adjustment events (both sides, incl. partial increases
+        # that have no standalone row in trades.csv). Written only when the
+        # run actually executed adjustments; signal-mode runs leave no file.
+        if self.rebalance_events:
+            event_cols = ["timestamp", "code", "side", "price", "qty", "notional",
+                          "target_weight", "reason"]
+            pd.DataFrame(self.rebalance_events, columns=event_cols).to_csv(
+                out / "rebalance_events.csv", index=False,
+            )
 
         # Metrics
         flat_metrics = {k: v for k, v in metrics.items() if not isinstance(v, dict)}

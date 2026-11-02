@@ -76,6 +76,10 @@ class ChinaAEngine(BaseEngine):
         """Round down to 100-share lots."""
         return max(int(raw_size / 100) * 100, 0)
 
+    def min_lot(self, symbol: str, price: float) -> float:
+        """A-share minimum lot: 100 shares (odd lots can only be sold)."""
+        return 100.0
+
     def calc_commission(self, size: float, price: float, _direction: int, is_open: bool) -> float:
         """A-share fee structure: commission + stamp tax (sell) + transfer fee.
 

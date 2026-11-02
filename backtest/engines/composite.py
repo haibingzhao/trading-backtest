@@ -134,6 +134,10 @@ class CompositeEngine(BaseEngine):
 
     # ── PnL / margin dispatch (route by symbol, not _active_symbol) ──
 
+    def min_lot(self, symbol: str, price: float) -> float:
+        """Delegate to the symbol's sub-engine (route by symbol)."""
+        return self._rule_for(symbol).min_lot(symbol, price)
+
     def _calc_pnl(
         self, symbol: str, direction: int, size: float,
         entry_price: float, exit_price: float,

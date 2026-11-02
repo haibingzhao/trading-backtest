@@ -67,6 +67,8 @@ runs/<策略名>/
     ├── equity.csv       # 净值曲线
     ├── metrics.csv      # 绩效指标
     ├── trades.csv       # 交易记录
+    ├── rebalance_events.csv # 差额调仓事件（delta 模式，可选）
+    ├── positions.csv    # 目标权重矩阵（非实际持仓）
     └── report.html      # HTML 报告（如启用）
 ```
 
@@ -90,6 +92,42 @@ runs/<策略名>/
   }
 }
 ```
+
+### 差额调仓模式（目标权重组合，`rebalance_mode: "delta"`）
+
+默认 `signal` 模式把信号值只当**方向**用：持仓在「空 → 非零」时开仓、「非零 → 空 / 反向」时平仓，**同向权重变化（如 0.50 → 0.20）不产生任何交易**。若策略的信号值本身就是目标组合权重（例如外部预先算好的 ETF 配置权重），必须启用 delta 模式，否则回测不会执行调仓。
+
+```json
+{
+  "codes": ["510300.SH", "510500.SH"],
+  "start_date": "2023-01-01",
+  "end_date": "2025-01-01",
+  "initial_cash": 1000000,
+  "rebalance_mode": "delta",
+  "no_trade_band_pct": 0.02,
+  "no_trade_band_max_pct": 0.05,
+  "stamp_tax": 0.0
+}
+```
+
+| 字段 | 默认值 | 说明 |
+|------|--------|------|
+| `rebalance_mode` | `"signal"` | `"signal"`（原行为）/ `"delta"`（目标权重差额调仓） |
+| `no_trade_band_pct` | `0.02` | 无交易带宽比例（相对净值） |
+| `no_trade_band_max_pct` | `0.05` | 带宽上限比例 |
+
+带宽按**金额**判定：`max(pct × equity, 一手市值)`，再以 `max_pct × equity` 封顶。一手市值由各市场引擎的 `min_lot()` 提供（A 股 100 股），避免小账户因一手面值过大而错判；带宽同时抑制权重不变时的逐日漂移。
+
+信号写法：`SignalEngine.generate()` 返回的每个 `Series` 值即该标的的目标权重，按 `_align` 的 `shift(1)` 在**下一交易日开盘**执行；`sum(|w|) <= 1` 时原样通过，现金隐式保留、不向上补齐。版本化权重可直接写成 `signal_engine.py` 的顶层字面量常量（AST 校验允许字面量 dict + import），权重随 `strategy_hash` 进入 `run_card.json`。A 股 ETF 免印花税，但引擎默认对所有卖出收万 5，ETF 组合**必须显式 `stamp_tax: 0`**。
+
+**执行规则**：减仓实现盈亏并产生 `exit_reason="rebalance"` 的交易记录；加仓按加权平均入场价并入原持仓，受现金约束（不足时按可用资金缩减份额）与涨跌停 / T+1 检查。带宽内、不足一手、被市场规则阻断均不交易。`rebalance_mode` 默认 `signal`，全部现有选股回测行为不变。
+
+**产物与评估口径**：
+
+- `artifacts/rebalance_events.csv`：记录 delta 模式下**每一笔实际执行的差额调整**，买入侧与卖出侧都记（`timestamp/code/side/price/qty/notional/target_weight/reason`），仅在确实发生调仓时生成；换手率、交易次数请用这个文件统计。
+- `trades.csv` 保持完整往返的 PnL 语义不变：`TradeRecord` 不建模部分加仓，加仓只在最终平仓时体现，因此 `trade_count` 会低估买入侧。
+- `positions.csv` 是**目标权重矩阵**，不是实际持仓；实际持仓需由 `trades.csv` + `equity.csv` 重建。
+- `next_order.json` 在 delta 模式下方向不变但需调仓时输出 `adjust` 动作（含 `delta_size` / `delta_notional`）。
 
 ### signal_engine.py 编写方式
 

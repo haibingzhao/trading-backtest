@@ -61,6 +61,9 @@ class BacktestConfigSchema(BaseModel):
     source: str = "tushare"
     interval: str = "1D"
     engine: str = "daily"
+    rebalance_mode: Optional[str] = None
+    no_trade_band_pct: Optional[float] = None
+    no_trade_band_max_pct: Optional[float] = None
     fundamental_fields: Optional[Dict[str, List[str]]] = None
     event_feeds: Optional[List[Dict[str, Any]]] = None
 
@@ -94,6 +97,28 @@ class BacktestConfigSchema(BaseModel):
     def valid_engine(cls, v: str) -> str:
         if v not in _VALID_ENGINES:
             raise ValueError(f"unsupported engine {v!r}, must be one of {_VALID_ENGINES}")
+        return v
+
+    @field_validator("rebalance_mode")
+    @classmethod
+    def valid_rebalance_mode(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        if v not in ("signal", "delta"):
+            raise ValueError(
+                f"unsupported rebalance_mode {v!r}, must be 'signal' or 'delta'"
+            )
+        return v
+
+    @field_validator("no_trade_band_pct", "no_trade_band_max_pct")
+    @classmethod
+    def valid_band_pct(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return v
+        if not (0.0 <= v <= 1.0):
+            raise ValueError(
+                "no_trade_band_pct / no_trade_band_max_pct must be within [0, 1]"
+            )
         return v
 
     @field_validator("source")
