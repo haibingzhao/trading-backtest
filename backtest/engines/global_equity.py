@@ -58,6 +58,16 @@ class GlobalEquityEngine(BaseEngine):
             return max(int(raw_size / 100) * 100, 0)
         return round(max(raw_size, 0.0), 2)
 
+    def min_lot(self, symbol: str, price: float) -> float:
+        """Smallest tradable increment, used as the delta rebalance band floor.
+
+        Must mirror ``round_size``: HK trades in 100-share lots, US allows
+        fractional shares down to 0.01. Without this override BaseEngine would
+        return 1.0, so an HK portfolio's one-lot notional (and thus its
+        no-trade band) would be 100x too small.
+        """
+        return 100.0 if self.market == "hk" else 0.01
+
     def calc_commission(self, size: float, price: float, _direction: int, is_open: bool) -> float:
         """US: configurable commission. HK: stamp tax + levies.
 

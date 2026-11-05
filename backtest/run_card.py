@@ -31,6 +31,8 @@ BACKTEST_SUMMARY_KEYS = (
     "engine",
     "initial_cash",
     "source",
+    "market",
+    "currency",
     "rebalance_mode",
     "engine_version",
 )
