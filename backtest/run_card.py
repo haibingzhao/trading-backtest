@@ -34,6 +34,12 @@ BACKTEST_SUMMARY_KEYS = (
     "market",
     "currency",
     "rebalance_mode",
+    "lot_sizes",
+    "t0_symbols",
+    "hk_stamp_tax",
+    "stamp_tax_exempt_symbols",
+    "hk_etf_symbols",
+    "price_limits",
     "engine_version",
 )
 

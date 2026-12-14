@@ -47,6 +47,41 @@ def validate_date_range(start_date: str, end_date: str) -> None:
         raise ValueError(f"start_date ({start_date}) > end_date ({end_date})")
 
 
+# Exchange-listed ETF / LOF prefix codes:
+#   SH: 50/51/52/56/58 (ETFs), SZ: 15/16 (ETFs + LOFs).
+# Issue #50 — these symbols look like A-shares (.SH / .SZ) but stock_zh_a_hist
+# can't price them; route through fund_etf_hist_sina instead.
+_ETF_PREFIXES = frozenset({"15", "16", "50", "51", "52", "56", "58"})
+
+
+def is_etf_listed(code: str) -> bool:
+    """Detect exchange-listed ETF / LOF symbols (e.g. 518880.SH, 159915.SZ)."""
+    upper = code.upper()
+    if not upper.endswith((".SH", ".SZ")):
+        return False
+    digits = upper.split(".")[0]
+    if len(digits) != 6 or not digits.isdigit():
+        return False
+    return digits[:2] in _ETF_PREFIXES
+
+
+def with_pre_close(frame: pd.DataFrame) -> pd.DataFrame:
+    """Fill missing daily reference prices from earlier bars of one symbol.
+
+    A provider's reference price can differ from yesterday's close on ex-dates.
+    Keep those values and leave the first reference unknown without prior data.
+    """
+    def valid_prices(column: pd.Series) -> pd.Series:
+        prices = pd.to_numeric(column, errors="coerce").astype(float)
+        return prices.where((prices > 0) & (prices < float("inf")))
+
+    frame = frame.sort_index()
+    previous = valid_prices(frame["close"]).ffill().shift(1)
+    if "pre_close" in frame:
+        previous = valid_prices(frame["pre_close"]).fillna(previous)
+    return frame.assign(pre_close=previous)
+
+
 def validate_ohlc(frame: pd.DataFrame, *, strategy: str = "drop") -> pd.DataFrame:
     """Drop, flag, or reject bars that violate OHLC invariants.
 

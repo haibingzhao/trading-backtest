@@ -11,7 +11,13 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
-from backtest.loaders.base import cached_loader_fetch, validate_date_range
+from backtest.loaders.base import (
+    cached_loader_fetch,
+    is_etf_listed as _is_etf_listed,
+    validate_date_range,
+    validate_ohlc,
+    with_pre_close,
+)
 from backtest.loaders.registry import register
 
 logger = logging.getLogger(__name__)
@@ -37,24 +43,6 @@ def _is_us(code: str) -> bool:
 
 def _is_crypto(code: str) -> bool:
     return "-USDT" in code.upper() or "/USDT" in code.upper()
-
-
-# Exchange-listed ETF / LOF prefix codes:
-#   SH: 50/51/52/56/58 (ETFs), SZ: 15/16 (ETFs + LOFs).
-# Issue #50 — these symbols look like A-shares (.SH / .SZ) but stock_zh_a_hist
-# can't price them; route through fund_etf_hist_sina instead.
-_ETF_PREFIXES = frozenset({"15", "16", "50", "51", "52", "56", "58"})
-
-
-def _is_etf_listed(code: str) -> bool:
-    """Detect exchange-listed ETF / LOF symbols (e.g. 518880.SH, 159915.SZ)."""
-    upper = code.upper()
-    if not upper.endswith((".SH", ".SZ")):
-        return False
-    digits = upper.split(".")[0]
-    if len(digits) != 6 or not digits.isdigit():
-        return False
-    return digits[:2] in _ETF_PREFIXES
 
 
 def _is_forex(code: str) -> bool:
@@ -122,7 +110,8 @@ class DataLoader:
                     timeframe=interval,
                     start_date=start_date,
                     end_date=end_date,
-                    fields=None,
+                    # Older ETF cache entries lack the pre-window reference price.
+                    fields=["pre_close"] if _is_etf_listed(code) else None,
                     fetch=lambda code=code: self._fetch_one(code, start_date, end_date, interval),
                 )
                 if df is not None and not df.empty:
@@ -201,9 +190,13 @@ class DataLoader:
         df = ak.fund_etf_hist_sina(symbol=symbol)
         if df is None or df.empty:
             return None
-        df = self._normalize(df, date_col="date")
-        # fund_etf_hist_sina returns full history — clip to window.
-        return df.loc[start_date:end_date]
+        # Sina's decoder may emit prevclose only on selected days.
+        if "pre_close" not in df:
+            df = df.rename(columns={"prevclose": "pre_close"})
+        df = self._normalize(df, date_col="date", extra_columns=("pre_close",))
+        # Discard invalid bars before their close can become another day's
+        # reference, including the session immediately before the window.
+        return with_pre_close(validate_ohlc(df)).loc[start_date:end_date]
 
     def _fetch_forex(self, ak, code: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
         """Fetch forex pair via forex_hist_em.
@@ -248,7 +241,9 @@ class DataLoader:
         return self._normalize(df, date_col="日期")
 
     @staticmethod
-    def _normalize(df: pd.DataFrame, date_col: str = "日期") -> pd.DataFrame:
+    def _normalize(
+        df: pd.DataFrame, date_col: str = "日期", *, extra_columns: tuple[str, ...] = (),
+    ) -> pd.DataFrame:
         """Normalize AKShare DataFrame to standard OHLCV schema.
 
         AKShare Chinese column names: 日期, 开盘, 最高, 最低, 收盘, 成交量
@@ -275,7 +270,10 @@ class DataLoader:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        ohlcv_cols = [c for c in ["open", "high", "low", "close", "volume"] if c in df.columns]
+        ohlcv_cols = [
+            c for c in ("open", "high", "low", "close", "volume", *extra_columns)
+            if c in df.columns
+        ]
         df = df[ohlcv_cols].dropna(subset=["open", "high", "low", "close"])
         if "volume" not in df.columns:
             df["volume"] = 0.0

@@ -14,10 +14,10 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, model_validator, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 try:
     from dotenv import load_dotenv
@@ -29,6 +29,7 @@ from backtest.loaders.registry import (
     FALLBACK_CHAINS,
     LOADER_REGISTRY,
     VALID_SOURCES,
+    _NO_NETWORK_FALLBACK_SOURCES,
     get_loader_cls_with_fallback,
     resolve_loader,
 )
@@ -42,12 +43,17 @@ from backtest.engines._market_hooks import (  # noqa: F401  (re-exported)
     _detect_market,
     _detect_submarket,
     _is_china_futures,
+    normalize_rule_map,
 )
 
 logger = logging.getLogger(__name__)
 
 _VALID_INTERVALS = {"1m", "5m", "15m", "30m", "1H", "4H", "1D"}
 _VALID_ENGINES = {"daily", "options"}
+_EQUITY_MARKETS = {"CN_A": "a_share", "HK": "hk_equity", "US": "us_equity"}
+_Symbol = Annotated[str, Field(pattern=r"^\S+$")]
+_Lot = Annotated[int, Field(strict=True, gt=0)]
+_PriceLimit = Annotated[float, Field(strict=True, gt=0, lt=1)]
 
 
 class BacktestConfigSchema(BaseModel):
@@ -61,11 +67,24 @@ class BacktestConfigSchema(BaseModel):
     source: str = "tushare"
     interval: str = "1D"
     engine: str = "daily"
+    market: Optional[_Symbol] = None
+    lot_sizes: dict[_Symbol, _Lot] = Field(default_factory=dict)
+    t0_symbols: list[_Symbol] = Field(default_factory=list)
+    stamp_tax_exempt_symbols: list[_Symbol] = Field(default_factory=list)
+    hk_etf_symbols: list[_Symbol] = Field(default_factory=list)
+    hk_stamp_tax: float = Field(default=0.001, strict=True, ge=0, le=1)
+    price_limits: dict[_Symbol, _PriceLimit | None] = Field(default_factory=dict)
     rebalance_mode: Optional[str] = None
     no_trade_band_pct: Optional[float] = None
     no_trade_band_max_pct: Optional[float] = None
     fundamental_fields: Optional[Dict[str, List[str]]] = None
     event_feeds: Optional[List[Dict[str, Any]]] = None
+
+    @field_validator("lot_sizes", "price_limits")
+    @classmethod
+    def check_rule_aliases(cls, v: dict, info: ValidationInfo) -> dict:
+        normalize_rule_map(v, info.field_name)
+        return v
 
     @field_validator("codes")
     @classmethod
@@ -157,6 +176,15 @@ class BacktestConfigSchema(BaseModel):
                 if not str(entry.get(key, "")).strip():
                     raise ValueError(f"event_feeds entry missing required field: {key}")
         return v
+
+    @model_validator(mode="after")
+    def market_matches_codes(self) -> "BacktestConfigSchema":
+        if self.market is not None:
+            expected = _EQUITY_MARKETS.get(self.market.upper(), self.market.lower())
+            mismatches = [c for c in self.codes if _detect_market(c, default="") != expected]
+            if mismatches:
+                raise ValueError(f"market={self.market!r} does not match codes {mismatches}")
+        return self
 
     @model_validator(mode="after")
     def start_before_end(self) -> "BacktestConfigSchema":
@@ -390,6 +418,8 @@ def _get_loader(source: str):
     try:
         return get_loader_cls_with_fallback(source)
     except NoAvailableSourceError:
+        if source in _NO_NETWORK_FALLBACK_SOURCES:
+            raise
         # Ultimate fallback for unknown sources
         if "tushare" in LOADER_REGISTRY:
             return LOADER_REGISTRY["tushare"]
@@ -491,54 +521,26 @@ def main(run_dir: Path) -> None:
     else:
         codes = _normalize_codes(codes, source)
         config["codes"] = codes
-        LoaderCls = _get_loader(source)
-        loader = LoaderCls()
-        data_map = loader.fetch(
-            codes,
-            config.get("start_date", ""),
-            config.get("end_date", ""),
-            fields=config.get("extra_fields") or None,
-            interval=interval,
+        try:
+            loader = _get_loader(source)()
+        except Exception as exc:
+            if not _requires_complete_equities(config):
+                raise
+            logger.warning("Could not initialize %s: %s", source, exc)
+            loader = None
+        data_map, sources = _fetch_with_fallback(
+            codes, config, interval, _detect_market(codes[0]), loader, source,
         )
-        # Runtime fallback: try next sources in chain when primary returns empty
-        if not data_map and codes:
-            market = _detect_market(codes[0])
-            for fb_name in FALLBACK_CHAINS.get(market, []):
-                if fb_name == source or fb_name not in LOADER_REGISTRY:
-                    continue
-                try:
-                    fb_loader = LOADER_REGISTRY[fb_name]()
-                except Exception as exc:
-                    logger.debug("Fallback loader %s failed to construct: %s", fb_name, exc)
-                    continue
-                if not fb_loader.is_available():
-                    continue
-                try:
-                    fb_codes = _normalize_codes(codes, fb_name)
-                    data_map = fb_loader.fetch(
-                        fb_codes, config.get("start_date", ""),
-                        config.get("end_date", ""), interval=interval,
-                    )
-                except Exception as exc:
-                    logger.debug("Fallback loader %s fetch failed: %s", fb_name, exc)
-                    continue
-                if data_map:
-                    logger.info("Runtime fallback: %s -> %s", source, fb_name)
-                    source = fb_name
-                    loader = fb_loader
-                    break
+        config["_run_card_effective_sources"] = sorted(sources)
 
-    # Loader-boundary OHLC sanity for every source, centralized at the one
-    # point all fetch paths converge (auto / single / runtime fallback).
-    data_map = _sanitize_data_map(data_map)
+    if _requires_complete_equities(config):
+        missing = [code for code in codes if code not in data_map]
+        if missing:
+            print(json.dumps({"error": f"Missing market data for delta portfolio: {missing}"}))
+            sys.exit(1)
     if not data_map:
         print(json.dumps({"error": "No data fetched"}))
         sys.exit(1)
-
-    if source == "auto":
-        config["_run_card_effective_sources"] = sorted(_group_codes_by_source(codes))
-    else:
-        config["_run_card_effective_sources"] = [source]
 
     # Engine
     engine_type = config.get("engine", "daily")
@@ -581,9 +583,10 @@ def main(run_dir: Path) -> None:
     else:
         bars_per_year = calc_bars_per_year(interval, effective_source)
 
-    # Auto mode: wrap preloaded data in a dummy loader
-    if source == "auto":
-        loader = _AutoLoader(data_map)
+    # Execute on the exact frames already checked, even for explicit providers.
+    # A fallback's name belongs in the run card, not in bare-ticker routing.
+    providers = config.get("_run_card_effective_sources", [])
+    loader = _AutoLoader(data_map, providers[0] if len(providers) == 1 else source)
 
     if engine_type == "options":
         from backtest.engines.options_portfolio import run_options_backtest
@@ -756,15 +759,21 @@ def _create_market_engine(source: str, config: dict, codes: List[str]):
         from backtest.engines.forex import ForexEngine
         return ForexEngine(config)
 
+    # Qualified equities always use their own rules, independent of provider.
+    # Unknown codes also default to a_share in the legacy detector, so check
+    # explicitly before overriding source-based routing for bare US tickers.
+    if markets & {"us_equity", "hk_equity"}:
+        from backtest.engines.global_equity import GlobalEquityEngine
+        return GlobalEquityEngine(config, market=_detect_submarket(codes))
+    if "a_share" in markets and all(_detect_market(c, default="") for c in codes):
+        from backtest.engines.china_a import ChinaAEngine
+        return ChinaAEngine(config)
+
     # Original routing (Wave 1)
     if source in ("okx", "ccxt"):
         from backtest.engines.crypto import CryptoEngine
         return CryptoEngine(config)
     elif source in ("tushare", "akshare", "futu"):
-        if markets & {"us_equity", "hk_equity"}:
-            from backtest.engines.global_equity import GlobalEquityEngine
-            market = _detect_submarket(codes)
-            return GlobalEquityEngine(config, market=market)
         from backtest.engines.china_a import ChinaAEngine
         return ChinaAEngine(config)
     elif source == "yfinance":
@@ -795,6 +804,64 @@ def _detect_primary_source(codes: List[str], source: str) -> str:
     return max(groups, key=lambda s: len(groups[s]))
 
 
+def _requires_complete_equities(config: dict) -> bool:
+    """An explicit ETF allocation must not silently lose a portfolio member."""
+    return (
+        config.get("rebalance_mode") == "delta"
+        and (config.get("market") or "").upper() in _EQUITY_MARKETS
+    )
+
+
+def _fetch_with_fallback(
+    codes: List[str], config: dict, interval: str, market: str, loader: Any,
+    source: str = "auto",
+) -> tuple[dict, set[str]]:
+    """Fetch and validate once, retaining each symbol's first usable provider."""
+    primary = getattr(loader, "name", source)
+    candidates = [primary] if loader is not None else []
+    if source not in _NO_NETWORK_FALLBACK_SOURCES:
+        candidates.extend(name for name in FALLBACK_CHAINS.get(market, []) if name != primary)
+    fill_missing = _requires_complete_equities(config) or (
+        source == "auto" and market in _EQUITY_MARKETS.values()
+        and all(_detect_market(c, default="") for c in codes)
+    )
+    collected = {}
+    sources = set()
+    for name in candidates:
+        pending = [c for c in codes if c not in collected]
+        if not pending:
+            break
+        try:
+            if name != primary:
+                if name not in LOADER_REGISTRY:
+                    continue
+                loader = LOADER_REGISTRY[name]()
+                if not loader.is_available():
+                    continue
+            requested = _normalize_codes(pending, name)
+            pass_fields = name == "tushare" or (name == primary and source != "auto")
+            fields = config.get("extra_fields") if pass_fields else None
+            frames = loader.fetch(
+                requested, config.get("start_date", ""), config.get("end_date", ""),
+                interval=interval, **({"fields": fields} if fields else {}),
+            )
+            usable = _sanitize_data_map(
+                {code: frames[key] for code, key in zip(pending, requested) if key in frames},
+                interval,
+            )
+        except Exception as exc:
+            if name == primary and source != "auto" and not fill_missing:
+                raise
+            logger.warning("Could not load %s via %s: %s", pending, name, exc)
+            continue
+        if usable:
+            collected.update(usable)
+            sources.add(name)
+            if not fill_missing:
+                break
+    return collected, sources
+
+
 def _fetch_auto(codes: List[str], config: dict, interval: str = "1D") -> dict:
     """Auto mode: route each market group through fallback chain.
 
@@ -808,44 +875,35 @@ def _fetch_auto(codes: List[str], config: dict, interval: str = "1D") -> dict:
     """
     market_groups = _group_codes_by_market(codes)
     merged = {}
-    start_date = config.get("start_date", "")
-    end_date = config.get("end_date", "")
+    sources = set()
 
     for market, market_codes in market_groups.items():
         try:
             loader = resolve_loader(market)
         except NoAvailableSourceError as exc:
+            if _requires_complete_equities(config):
+                logger.warning("No available data source for %s: %s", market, exc)
+                continue
             # Fallback: try legacy source mapping
             legacy_src = _MARKET_TO_SOURCE.get(market, "tushare")
             logger.warning("Fallback chain failed for %s: %s — trying %s", market, exc, legacy_src)
             LoaderCls = _get_loader(legacy_src)
             loader = LoaderCls()
+        except Exception as exc:
+            # An availability probe may fail before the resolver reaches
+            # the remaining providers. Try each provider independently.
+            logger.warning("Could not resolve loader for %s: %s", market, exc)
+            loader = None
 
-        src_name = getattr(loader, "name", "unknown")
-        normalized_codes = _normalize_codes(market_codes, src_name)
-        fields = config.get("extra_fields") if src_name == "tushare" else None
-        result = loader.fetch(normalized_codes, start_date, end_date, fields=fields, interval=interval)
-
-        # Runtime fallback: try remaining sources when primary returns empty
-        if not result:
-            for fb_name in FALLBACK_CHAINS.get(market, []):
-                if fb_name == src_name or fb_name not in LOADER_REGISTRY:
-                    continue
-                fb_loader = LOADER_REGISTRY[fb_name]()
-                if not fb_loader.is_available():
-                    continue
-                fb_codes = _normalize_codes(market_codes, fb_name)
-                result = fb_loader.fetch(fb_codes, start_date, end_date, interval=interval)
-                if result:
-                    logger.info("Runtime fallback: %s -> %s for %s", src_name, fb_name, market)
-                    break
-
+        result, providers = _fetch_with_fallback(market_codes, config, interval, market, loader)
         merged.update(result)
+        sources.update(providers)
 
+    config["_run_card_effective_sources"] = sorted(sources)
     return merged
 
 
-def _sanitize_data_map(data_map: dict) -> dict:
+def _sanitize_data_map(data_map: dict, interval: str = "1D") -> dict:
     """Drop structurally-invalid OHLC bars from every fetched frame.
 
     Each loader only drops NaN rows, so a bar that violates the OHLC
@@ -858,18 +916,50 @@ def _sanitize_data_map(data_map: dict) -> dict:
 
     Args:
         data_map: ``code -> DataFrame`` map as returned by a loader fetch.
+        interval: Requested bar interval, used to reject disguised daily bars.
 
     Returns:
         The same mapping with each frame's invalid bars removed.
     """
-    return {code: validate_ohlc(frame) for code, frame in data_map.items()}
+    result = {}
+    for code, frame in data_map.items():
+        if frame is None or frame.empty:
+            continue
+        is_cn_hk = _detect_market(code, default="") in {"a_share", "hk_equity"}
+        if is_cn_hk:
+            # A close-only provider cannot supply a next-open execution. Try
+            # the next provider rather than using a close as the same day's open.
+            if not {"open", "close"}.issubset(frame.columns):
+                logger.warning("Missing open or close for %s", code)
+                continue
+            columns = [c for c in ("open", "high", "low", "close") if c in frame]
+            prices = frame[columns].apply(pd.to_numeric, errors="coerce")
+            valid = ((prices > 0) & (prices < float("inf"))).fillna(False).all(axis=1)
+            frame = frame.loc[valid].copy()
+            frame[columns] = prices.loc[valid]
+        frame = validate_ohlc(frame)
+        if frame.empty or ("close" in frame and frame["close"].isna().all()):
+            continue
+        # Some providers and older caches return daily bars for minute
+        # requests. Mainland and HK sessions have no midnight-only series.
+        if (
+            interval.endswith(("m", "H"))
+            and is_cn_hk
+            and isinstance(frame.index, pd.DatetimeIndex)
+            and frame.index.equals(frame.index.normalize())
+        ):
+            logger.warning("Ignoring daily bars for %s at requested interval %s", code, interval)
+            continue
+        result[code] = frame
+    return result
 
 
 class _AutoLoader:
-    """Dummy loader for auto mode: returns pre-fetched data maps."""
+    """Return the same sanitized data used for provider selection."""
 
-    def __init__(self, data_map: dict):
+    def __init__(self, data_map: dict, name: str = "auto"):
         self._data = data_map
+        self.name = name
 
     def fetch(self, codes, start_date, end_date, fields=None, interval="1D"):
         """Return preloaded rows for requested codes."""

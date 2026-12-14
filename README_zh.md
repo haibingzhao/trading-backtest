@@ -138,6 +138,63 @@ python -m backtest.runner runs/my_strategy
 }
 ```
 
+### A 股和港股 ETF 目标权重回测
+
+上游按市场分别下发 `config.json`，信号值表示目标权重。下面是两份配置中与市场规则相关的字段。仍需填写起止日期等通用字段。声明 `market` 后，所有代码必须与该市场一致并带交易所后缀。跨市场组合沿用原有自动路由，省略 `market`。
+
+- 交易规则按标的后缀选择。自动取数时，行情源只补缺失或没有有效行情的标的，已通过校验的数据直接用于回测。显式指定 `CN_A`、`HK` 或 `US` 的 `delta` 组合若仍缺行情，回测会报错并列出缺失代码。`source="local"` 只读本地数据。
+- 信号在下一根 K 线开盘执行。开盘调仓和止损检查使用当时的开盘价估值，收盘后再记录净值。当止损受 T+1 或跌停限制时，保留移动止损记录供后续重新判断。触发止损的标的在本根 K 线不再按目标权重买入。
+
+**A 股 ETF**
+
+```json
+{
+  "codes": ["510300.SH", "518880.SH", "588000.SH", "159937.SZ"],
+  "market": "CN_A",
+  "source": "auto",
+  "rebalance_mode": "delta",
+  "commission": 0.005,
+  "commission_rate": 0.005,
+  "stamp_tax": 0,
+  "transfer_fee": 0,
+  "t0_symbols": ["518880.SH", "159937.SZ"],
+  "price_limits": {"159937.SZ": 0.10}
+}
+```
+
+- 仅 `t0_symbols` 中的标的可当日买入后卖出。名单由上游按 `etf_universe_member.settlement_cycle = 'T0'` 生成，缺省为空。做空和涨跌停检查仍然有效。A 股佣金计算使用 `commission_rate` 和 `commission_min`。
+- `588xxx` 和[深交所首批 20% 名单](https://docs.static.szse.cn/www/aboutus/trends/news/W020200821764606607644.pdf)中的 18 只创业板 ETF 按 20% 检查。其他 `159xxx` 默认 10%。新上市产品或不同跟踪指数可用 `price_limits` 逐标的指定比例，`null` 表示跳过。
+- **模型假设**　按本次验收约定，`511xxx` 默认跳过涨跌停检查。这可能高估可成交量。[上交所交易规则第 3.3.13 条](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)规定基金通常有 10% 限制，[深交所债券 ETF 说明](https://investor.szse.cn/video/t20140527_537956.html)也列出 10%。可按产品公告显式设置，如 `"price_limits": {"511010.SH": 0.10}`。
+- 日线优先使用行情源的前收盘价，缺失时用该标的此前最近的有效收盘价推导。除息日的推导值可能与交易所参考价不同。开盘价与前收盘价用于检查涨跌停，滑点后的成交价也受上下限约束。缺少前收盘价时跳过该次检查，禁止用当天收盘涨跌幅推断。日内数据不会把上一根分钟线收盘价当成昨收。
+- 同向加仓沿用原持仓的 `entry_time`。日内多次调仓可能提前卖出当天新增的 T+1 份额，当前未按买入批次拆分可卖数量。期末 `end_of_backtest` 强平仅用于回测结算。
+
+**港股 ETF**
+
+```json
+{
+  "codes": ["02800.HK", "03033.HK", "03466.HK"],
+  "market": "HK",
+  "source": "auto",
+  "rebalance_mode": "delta",
+  "lot_sizes": {"02800.HK": 500, "03033.HK": 200, "03466.HK": 50},
+  "hk_stamp_tax": 0,
+  "hk_etf_symbols": ["02800.HK", "03033.HK", "03466.HK"]
+}
+```
+
+- `lot_sizes` 取自上游 `etf_universe_member.lot_size`，每手股数必须为正整数。缺失时回退到 100 股，每个标的告警一次。该配置在一次回测内固定。带宽为权益的 2% 与一手市值两者中的较大值，上限为权益的 5%。
+- 规则查询忽略后缀大小写，港股数字代码补齐五位，例如 `2800.hk` 与 `02800.HK` 使用同一条规则，持仓和导出文件仍保留原代码。`lot_sizes` 或 `price_limits` 中同一标的存在冲突值时拒绝运行。
+- 纯 ETF 组合可用 `hk_stamp_tax: 0` 整体免税，佣金、征费和结算费仍计算。混合组合保留默认税率，用 `hk_etf_symbols` 声明 ETF，可同时启用[印花税豁免](https://www.ird.gov.hk/eng/faq/ETFs.htm)与[港交所 ETF 价位表](https://www.hkex.com.hk/Products/Securities/Exchange-Traded-Products/Investors?sc_lang=en)的滑点后就近取整。仅需免税时用 `stamp_tax_exempt_symbols`。两份名单外的标的按[港交所收费规则](https://www.hkex.com.hk/Services/Rules-and-Forms-and-Fees/Fees/Securities-%28Hong-Kong%29/Trading/Transaction?sc_lang=en)默认双边各收 0.1%，每笔向上取整至 1 港元。卖出资金即时可用，未模拟 T+2 交收。
+
+**回测核对**
+
+- `run_card.json` 的 `config_hash` 覆盖完整配置，`data_sources` 记录实际提供行情的数据源。
+- `artifacts/rebalance_events.csv` 记录实际增减仓，`trades.csv` 记录按平仓拆分的往返交易。日内回测保留成交时间，日线仅保留日期。
+- `lot_size_orders.csv` 记录多头开仓和加仓的实际买单。开仓目标不足一手的尝试记为零股，单独计入 `missed_trades`。每根 K 线重试一次就计一次。
+- `lot_size_impact.json` 按每笔成交买单的半手市值估算取整影响，混合手数时 `lot_size` 为 `null`，逐标的值见 `lot_sizes`。旧回测缺少买单文件时退回到 `trades.csv` 估算，可能重复计算分批平仓或遗漏加仓。
+
+自定义 `BaseEngine` 子类覆盖 `round_size`、`apply_slippage` 或 `calc_commission` 时，需接受可选关键字参数 `symbol`。内置引擎已支持该参数。
+
 ### 加密货币（24/7）
 
 ```json

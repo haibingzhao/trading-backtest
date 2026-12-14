@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import math
 import re as _re
 import sys
 from abc import ABC, abstractmethod
@@ -32,6 +33,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 
+from backtest.engines._market_hooks import _detect_market
+from backtest.loaders.base import is_etf_listed, with_pre_close
 from backtest.loaders.rsshub_events import (
     FeedSpec,
     RSSHubEventProvider,
@@ -50,6 +53,11 @@ from backtest.metrics import (
 from backtest.models import EquitySnapshot, Position, TradeRecord
 
 logger = logging.getLogger(__name__)
+
+
+def floor_to_lot(raw_size: float, lot: int) -> int:
+    """Allow for floating-point error in weight × equity ÷ price at a lot boundary."""
+    return max(0, math.floor(raw_size + 2 * math.ulp(raw_size)) // lot * lot)
 
 
 def _run_card_data_sources(config: Dict[str, Any], loader: Any) -> List[str]:
@@ -288,6 +296,7 @@ class BaseEngine(ABC):
         # therefore has no standalone trade row. Turnover / trade-count
         # metrics must read this list, not `trades`.
         self.rebalance_events: List[Dict[str, Any]] = []
+        self._lot_orders: list[dict[str, Any]] | None = None
         self.equity_snapshots: List[EquitySnapshot] = []
         self._bar_idx: int = 0
         self._active_symbol: str = ""  # set by _rebalance/_close_position for subclass use
@@ -329,12 +338,13 @@ class BaseEngine(ABC):
         """
 
     @abstractmethod
-    def round_size(self, raw_size: float, price: float) -> float:
+    def round_size(self, raw_size: float, price: float, *, symbol: str = "") -> float:
         """Round position size per market lot rules.
 
         Args:
             raw_size: Desired size.
             price: Current price.
+            symbol: Instrument whose lot rules apply.
 
         Returns:
             Rounded size.
@@ -357,7 +367,9 @@ class BaseEngine(ABC):
         return 1.0
 
     @abstractmethod
-    def calc_commission(self, size: float, price: float, direction: int, is_open: bool) -> float:
+    def calc_commission(
+        self, size: float, price: float, direction: int, is_open: bool, *, symbol: str = "",
+    ) -> float:
         """Calculate commission for a trade.
 
         Args:
@@ -365,22 +377,29 @@ class BaseEngine(ABC):
             price: Execution price.
             direction: 1 or -1.
             is_open: True for opening, False for closing.
+            symbol: Instrument whose fees apply.
 
         Returns:
             Commission amount.
         """
 
     @abstractmethod
-    def apply_slippage(self, price: float, direction: int) -> float:
+    def apply_slippage(self, price: float, direction: int, *, symbol: str = "") -> float:
         """Apply slippage to execution price.
 
         Args:
             price: Raw price.
             direction: 1 (buying / covering short) or -1 (selling / shorting).
+            symbol: Instrument whose tick size and spread apply.
 
         Returns:
             Slipped price.
         """
+
+    def _execution_price(self, symbol: str, bar: pd.Series, direction: int) -> float:
+        """Apply slippage and any market-specific bounds at execution time."""
+        price = float(bar.get("open", bar.get("close", 0)))
+        return self.apply_slippage(price, direction, symbol=symbol)
 
     def on_bar(self, symbol: str, bar: pd.Series, timestamp: pd.Timestamp) -> None:
         """Per-bar market-rule hook (funding fees, liquidation, etc.).
@@ -454,6 +473,12 @@ class BaseEngine(ABC):
         if not data_map:
             print(json.dumps({"error": "No data fetched"}))
             sys.exit(1)
+        # The auto chain can return OHLCV-only frames from several providers.
+        # Never treat the previous intraday bar as the previous day's close.
+        if interval == "1D":
+            for code, frame in data_map.items():
+                if is_etf_listed(code):
+                    data_map[code] = with_pre_close(frame)
         data_map = _maybe_enrich_fundamentals(data_map, config)
         data_map = _maybe_enrich_events(data_map, config)
 
@@ -488,6 +513,10 @@ class BaseEngine(ABC):
         valid_codes = [c for c in valid_codes if c in target_pos.columns]
 
         # 4. Bar-by-bar execution
+        analyze_lots = config.get("lot_size_analysis") or any(
+            c.upper().endswith((".SH", ".SZ", ".BJ", ".HK")) for c in valid_codes
+        )
+        self._lot_orders = [] if write_artifacts and analyze_lots else None
         self._execute_bars(dates, data_map, close_df, target_pos, valid_codes)
 
         # 5. Build output series
@@ -576,16 +605,17 @@ class BaseEngine(ABC):
                 (_art_dir / "validation.json").write_text(
                     json.dumps(m["validation"], indent=2, ensure_ascii=False), encoding="utf-8")
 
-            # 8b. Lot-size impact analysis (after trades.csv is written)
-            _is_lot_market = any(
-                any(suf in c for c in codes) for suf in (".SH", ".SZ", ".HK")
-            )
-            if config.get("lot_size_analysis") or _is_lot_market:
+            # 8b. Analyze actual entry orders. Round-trip trade rows split
+            # entries on partial exits and merge multiple buys on increases.
+            if self._lot_orders is not None:
                 try:
                     from backtest.lot_size_analysis import quantify_lot_impact
                     trades_csv = _art_dir / "trades.csv"
                     if trades_csv.exists():
-                        lot_impact = quantify_lot_impact(trades_csv, self.initial_capital)
+                        lot_impact = quantify_lot_impact(
+                            trades_csv, self.initial_capital,
+                            lot_sizes={c: self.min_lot(c, 0.0) for c in valid_codes},
+                        )
                         m["lot_size_impact"] = lot_impact
                         lot_path = _art_dir / "lot_size_impact.json"
                         lot_path.write_text(json.dumps(lot_impact, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -627,6 +657,11 @@ class BaseEngine(ABC):
         codes: List[str],
     ) -> None:
         """Bar-by-bar execution with market rule enforcement."""
+        # Opening decisions can only use marks known at the open. For a
+        # closed market, carry its previous mark across the shared calendar.
+        open_df = pd.DataFrame({
+            c: data_map[c].get("open", data_map[c]["close"]) for c in codes
+        }, index=dates).fillna(close_df.shift(1))
         for i, ts in enumerate(dates):
             self._bar_idx = i
 
@@ -636,21 +671,25 @@ class BaseEngine(ABC):
                     self.on_bar(c, data_map[c].loc[ts], ts)
 
             # a2. Engine-level stop rules check (before rebalance)
+            stopped = set()
             if self._stop_rules and self.positions:
                 force_close = self._stop_rules.check_positions(
-                    self.positions, close_df, ts
+                    self.positions, open_df, ts
                 )
                 for sym, reason in force_close:
-                    if sym in self.positions and ts in close_df.index:
-                        bar = data_map.get(sym)
-                        if bar is not None and ts in bar.index:
-                            open_price = float(bar.loc[ts].get("open", bar.loc[ts].get("close", 0)))
-                            price = self.apply_slippage(open_price, -self.positions[sym].direction)
-                            self._close_position(sym, price, ts, reason)
+                    stopped.add(sym)
+                    if ts not in data_map[sym].index:
+                        continue
+                    row = data_map[sym].loc[ts]
+                    if self.can_execute(sym, 0, row):
+                        price = self._execution_price(sym, row, -self.positions[sym].direction)
+                        self._close_position(sym, price, ts, reason)
 
             # b. Rebalance each symbol to target weight
-            equity = self._calc_equity(close_df, ts)
+            equity = self._calc_equity(open_df, ts)
             for c in codes:
+                if c in stopped:
+                    continue  # no immediate re-entry or increase during a blocked exit
                 try:
                     target_w = float(target_pos.at[ts, c]) if ts in target_pos.index else 0.0
                     self._rebalance(c, target_w, data_map.get(c), ts, equity)
@@ -718,8 +757,7 @@ class BaseEngine(ABC):
             need_close = target_dir == 0 or target_dir != current_pos.direction
             if need_close:
                 if self.can_execute(symbol, 0, bar):
-                    open_price = float(bar.get("open", bar.get("close", 0)))
-                    price = self.apply_slippage(open_price, -current_pos.direction)
+                    price = self._execution_price(symbol, bar, -current_pos.direction)
                     self._close_position(symbol, price, ts, "signal")
                 else:
                     return  # blocked (e.g. limit-down can't sell)
@@ -737,31 +775,20 @@ class BaseEngine(ABC):
             if open_price <= 0:
                 return
 
-            slipped = self.apply_slippage(open_price, target_dir)
+            slipped = self._execution_price(symbol, bar, target_dir)
+            if slipped <= 0:
+                return
             leverage = self.default_leverage
             target_notional = abs(target_weight) * equity * leverage
             raw_size = self._calc_raw_size(symbol, target_notional, slipped)
-            size = self.round_size(raw_size, slipped)
+            size = self.round_size(raw_size, slipped, symbol=symbol)
+            if size <= 0:
+                if target_dir == 1 and raw_size > 0:
+                    self._record_lot_order(symbol, ts, slipped, 0)
+                return
+            size, comm = self._fund_entry(symbol, target_dir, size, slipped, ts)
             if size <= 0:
                 return
-
-            margin = self._calc_margin(symbol, size, slipped, leverage)
-            comm = self.calc_commission(size, slipped, target_dir, is_open=True)
-
-            # Capital check — reduce if insufficient
-            if margin + comm > self.capital:
-                available = self.capital - comm
-                if available <= 0:
-                    return
-                size = self.round_size(
-                    self._calc_raw_size(symbol, available * leverage, slipped), slipped,
-                )
-                if size <= 0:
-                    return
-                margin = self._calc_margin(symbol, size, slipped, leverage)
-                comm = self.calc_commission(size, slipped, target_dir, is_open=True)
-
-            self.capital -= (margin + comm)
             self.positions[symbol] = Position(
                 symbol=symbol,
                 direction=target_dir,
@@ -772,6 +799,63 @@ class BaseEngine(ABC):
                 entry_bar_idx=self._bar_idx,
                 entry_commission=comm,
             )
+
+    def _trade_timestamp(self, ts: pd.Timestamp) -> str:
+        """Keep daily CSVs date-only and retain execution times for intraday audits."""
+        if self.config.get("interval", "1D") == "1D" and hasattr(ts, "date"):
+            return str(ts.date())
+        return str(ts)
+
+    def _record_lot_order(
+        self, symbol: str, ts: pd.Timestamp, price: float, size: float,
+    ) -> None:
+        if self._lot_orders is not None:
+            self._lot_orders.append({
+                "timestamp": self._trade_timestamp(ts), "code": symbol, "side": "buy", "price": price, "qty": size,
+            })
+
+    def _fund_entry(
+        self, symbol: str, direction: int, size: float, price: float, ts: pd.Timestamp,
+    ) -> tuple[float, float]:
+        """Debit an open or increase, returning the actual quantity and commission."""
+        leverage = self.default_leverage
+        if self.capital <= 0:
+            return 0.0, 0.0
+
+        def cost(qty: float) -> tuple[float, float]:
+            fee = self.calc_commission(qty, price, direction, is_open=True, symbol=symbol)
+            return self._calc_margin(symbol, qty, price, leverage) + fee, fee
+
+        total, comm = cost(size)
+        budget = self.capital + 2 * math.ulp(self.capital)
+        if total > budget:
+            if _detect_market(symbol, default="") in {"a_share", "hk_equity"}:
+                # Fees include minimums and rounded stamp duty. Reserving the
+                # full requested fee can wrongly eliminate an affordable lot.
+                lot = self.min_lot(symbol, price)
+                low, high = 0, int(size // lot)
+                while high - low > 1:
+                    mid = (low + high) // 2
+                    if cost(mid * lot)[0] <= budget:
+                        low = mid
+                    else:
+                        high = mid
+                size = low * lot
+            else:
+                available = max(self.capital - comm, 0.0)
+                size = self.round_size(
+                    self._calc_raw_size(symbol, available * leverage, price), price, symbol=symbol,
+                )
+            if size <= 0:
+                return 0.0, 0.0
+            total, comm = cost(size)
+
+        self.capital -= total
+        if -2 * math.ulp(budget) <= self.capital < 0:
+            self.capital = 0.0
+        if direction == 1:
+            self._record_lot_order(symbol, ts, price, size)
+        return size, comm
 
     # ── Delta rebalance (rebalance_mode="delta") ──
 
@@ -836,12 +920,13 @@ class BaseEngine(ABC):
 
         # Reductions execute against the close-side price, increases against
         # the open-side price (mirrors _rebalance's close/open paths).
-        reduce_price = self.apply_slippage(open_price, -pos.direction)
-        increase_price = self.apply_slippage(open_price, pos.direction)
+        increase_price = self._execution_price(symbol, bar, pos.direction)
+        if increase_price <= 0:
+            return
 
         target_notional = abs(target_weight) * equity * self.default_leverage
         target_size = self.round_size(
-            self._calc_raw_size(symbol, target_notional, increase_price), increase_price,
+            self._calc_raw_size(symbol, target_notional, increase_price), increase_price, symbol=symbol,
         )
         delta = target_size - pos.size
 
@@ -852,7 +937,8 @@ class BaseEngine(ABC):
             return
 
         if delta < 0:
-            size = self.round_size(-delta, reduce_price)
+            reduce_price = self._execution_price(symbol, bar, -pos.direction)
+            size = self.round_size(-delta, reduce_price, symbol=symbol)
             if size <= 0:
                 return
             if not self.can_execute(symbol, 0, bar):
@@ -861,7 +947,7 @@ class BaseEngine(ABC):
             side = "sell" if pos.direction == 1 else "buy"
             price = reduce_price
         else:
-            size = self.round_size(delta, increase_price)
+            size = self.round_size(delta, increase_price, symbol=symbol)
             if size <= 0:
                 return
             if not self.can_execute(symbol, pos.direction, bar):
@@ -891,7 +977,7 @@ class BaseEngine(ABC):
         trade rows carry realised PnL and would double count a partial buy.
         """
         self.rebalance_events.append({
-            "timestamp": str(ts.date()) if hasattr(ts, "date") else str(ts),
+            "timestamp": self._trade_timestamp(ts),
             "code": symbol,
             "side": side,
             "price": round(price, 4),
@@ -916,7 +1002,7 @@ class BaseEngine(ABC):
         if pos is None or size <= 0 or size > pos.size:
             return 0.0
 
-        exit_comm = self.calc_commission(size, price, pos.direction, is_open=False)
+        exit_comm = self.calc_commission(size, price, pos.direction, is_open=False, symbol=symbol)
         pnl = self._calc_pnl(symbol, pos.direction, size, pos.entry_price, price)
         margin_sold = self._calc_margin(symbol, size, pos.entry_price, pos.leverage)
         pnl_pct = pnl / margin_sold * 100 if margin_sold > 1e-9 else 0.0
@@ -934,6 +1020,8 @@ class BaseEngine(ABC):
             )
         else:
             self.positions.pop(symbol, None)
+            if self._stop_rules:
+                self._stop_rules.on_position_closed(symbol)
 
         self.trades.append(TradeRecord(
             symbol=symbol,
@@ -965,24 +1053,9 @@ class BaseEngine(ABC):
         if pos is None or size <= 0:
             return 0.0
 
-        leverage = self.default_leverage
-        comm = self.calc_commission(size, price, pos.direction, is_open=True)
-        margin = self._calc_margin(symbol, size, price, leverage)
-
-        # Capital check — reduce if insufficient
-        if margin + comm > self.capital:
-            available = self.capital - comm
-            if available <= 0:
-                return 0.0
-            size = self.round_size(
-                self._calc_raw_size(symbol, available * leverage, price), price,
-            )
-            if size <= 0:
-                return 0.0
-            margin = self._calc_margin(symbol, size, price, leverage)
-            comm = self.calc_commission(size, price, pos.direction, is_open=True)
-
-        self.capital -= (margin + comm)
+        size, comm = self._fund_entry(symbol, pos.direction, size, price, ts)
+        if size <= 0:
+            return 0.0
 
         total_size = pos.size + size
         avg_entry = (pos.size * pos.entry_price + size * price) / total_size
@@ -1006,11 +1079,13 @@ class BaseEngine(ABC):
         pos = self.positions.pop(symbol, None)
         if pos is None:
             return
+        if self._stop_rules:
+            self._stop_rules.on_position_closed(symbol)
 
         pnl = self._calc_pnl(symbol, pos.direction, pos.size, pos.entry_price, exit_price)
         margin = self._calc_margin(symbol, pos.size, pos.entry_price, pos.leverage)
         pnl_pct = pnl / margin * 100 if margin > 1e-9 else 0.0
-        exit_comm = self.calc_commission(pos.size, exit_price, pos.direction, is_open=False)
+        exit_comm = self.calc_commission(pos.size, exit_price, pos.direction, is_open=False, symbol=symbol)
 
         self.capital += margin + pnl - exit_comm
 
@@ -1092,16 +1167,16 @@ class BaseEngine(ABC):
             # Estimated target size (based on target weight and equity)
             target_notional = abs(last_signal) * end_equity * self.default_leverage
             est_size = self.round_size(
-                self._calc_raw_size(code, target_notional, ref_price), ref_price
+                self._calc_raw_size(code, target_notional, ref_price), ref_price, symbol=code,
             ) if ref_price > 0 and target_dir != 0 else 0.0
 
             # Determine action
             adjust_fields: Dict[str, Any] = {}
-            if current_dir == 0 and target_dir == 0:
-                action = "wait"  # no position, no signal → stay flat
-            elif current_dir == 0 and target_dir != 0:
+            if current_dir == 0 and est_size <= 0:
+                action = "wait"  # includes nonzero weights worth less than one lot
+            elif current_dir == 0:
                 action = "open_long" if target_dir == 1 else "open_short"
-            elif current_dir != 0 and target_dir == 0:
+            elif target_dir == 0 or (current_dir != target_dir and est_size <= 0):
                 action = "close"
             elif current_dir == target_dir:
                 action = "hold"  # same direction, maintain
@@ -1177,7 +1252,7 @@ class BaseEngine(ABC):
             f.unlink()
         for name in ("equity.csv", "positions.csv", "trades.csv", "metrics.csv",
                      "chart_data.json", "report.html", "validation.json",
-                     "rolling_monitor.json", "lot_size_impact.json",
+                     "rolling_monitor.json", "lot_size_impact.json", "lot_size_orders.csv",
                      "next_order.json", "rebalance_events.csv"):
             (out / name).unlink(missing_ok=True)
 
@@ -1208,7 +1283,7 @@ class BaseEngine(ABC):
         for t in self.trades:
             # Entry event
             trade_rows.append({
-                "timestamp": str(t.entry_time.date()) if hasattr(t.entry_time, "date") else str(t.entry_time),
+                "timestamp": self._trade_timestamp(t.entry_time),
                 "code": t.symbol,
                 "side": "buy" if t.direction == 1 else "sell",
                 "price": round(t.entry_price, 4),
@@ -1218,13 +1293,13 @@ class BaseEngine(ABC):
                 "holding_days": 0,
                 "return_pct": 0.0,
             })
-            # Exit event
+            # Count calendar changes, including an overnight hold under 24h.
             try:
-                hold_days = (t.exit_time - t.entry_time).days
-            except Exception:
+                hold_days = (t.exit_time.date() - t.entry_time.date()).days
+            except (AttributeError, TypeError):
                 hold_days = 0
             trade_rows.append({
-                "timestamp": str(t.exit_time.date()) if hasattr(t.exit_time, "date") else str(t.exit_time),
+                "timestamp": self._trade_timestamp(t.exit_time),
                 "code": t.symbol,
                 "side": "sell" if t.direction == 1 else "buy",
                 "price": round(t.exit_price, 4),
@@ -1237,6 +1312,11 @@ class BaseEngine(ABC):
 
         trade_cols = ["timestamp", "code", "side", "price", "qty", "reason", "pnl", "holding_days", "return_pct"]
         pd.DataFrame(trade_rows or [], columns=trade_cols).to_csv(out / "trades.csv", index=False)
+
+        if self._lot_orders is not None:
+            pd.DataFrame(
+                self._lot_orders, columns=["timestamp", "code", "side", "price", "qty"],
+            ).to_csv(out / "lot_size_orders.csv", index=False)
 
         # Delta-mode adjustment events (both sides, incl. partial increases
         # that have no standalone row in trades.csv). Written only when the

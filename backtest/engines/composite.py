@@ -92,45 +92,30 @@ class CompositeEngine(BaseEngine):
     # ── Stateless method dispatch ──
 
     def can_execute(self, symbol: str, direction: int, bar: pd.Series) -> bool:
-        """Market-rule check with T+1 interceptor for A-shares."""
-        market = self._symbol_market.get(symbol, "a_share")
+        """Let the rule engine check the actual shared position (e.g. T+1)."""
+        rule = self._rule_for(symbol)
+        if self._symbol_market.get(symbol) == "a_share":
+            rule.positions = self.positions
+        return rule.can_execute(symbol, direction, bar)
 
-        # T+1: intercept here because sub-engine has no access to shared positions
-        if market == "a_share" and direction == 0:
-            pos = self.positions.get(symbol)
-            if pos is not None:
-                bar_date = None
-                if hasattr(bar, "name") and hasattr(bar.name, "date"):
-                    bar_date = bar.name.date()
-                entry_date = (
-                    pos.entry_time.date()
-                    if hasattr(pos.entry_time, "date")
-                    else None
-                )
-                if bar_date and entry_date and bar_date == entry_date:
-                    return False
-
-        # Delegate remaining checks (price limits, short-sell block, etc.)
-        return self._rule_for(symbol).can_execute(symbol, direction, bar)
-
-    def round_size(self, raw_size: float, price: float) -> float:
-        """Delegate to active symbol's sub-engine."""
-        return self._rule_for(self._active_symbol).round_size(raw_size, price)
+    def round_size(self, raw_size: float, price: float, *, symbol: str = "") -> float:
+        symbol = symbol or self._active_symbol
+        return self._rule_for(symbol).round_size(raw_size, price, symbol=symbol)
 
     def calc_commission(
-        self, size: float, price: float, direction: int, is_open: bool,
+        self, size: float, price: float, direction: int, is_open: bool, *, symbol: str = "",
     ) -> float:
-        """Delegate to active symbol's sub-engine."""
-        return self._rule_for(self._active_symbol).calc_commission(
-            size, price, direction, is_open,
+        symbol = symbol or self._active_symbol
+        return self._rule_for(symbol).calc_commission(
+            size, price, direction, is_open, symbol=symbol,
         )
 
-    def apply_slippage(self, price: float, direction: int) -> float:
-        """Delegate to active symbol's sub-engine."""
-        sub = self._rule_for(self._active_symbol)
-        # ForexEngine needs _active_symbol set on the sub-engine
-        sub._active_symbol = self._active_symbol
-        return sub.apply_slippage(price, direction)
+    def apply_slippage(self, price: float, direction: int, *, symbol: str = "") -> float:
+        symbol = symbol or self._active_symbol
+        return self._rule_for(symbol).apply_slippage(price, direction, symbol=symbol)
+
+    def _execution_price(self, symbol: str, bar: pd.Series, direction: int) -> float:
+        return self._rule_for(symbol)._execution_price(symbol, bar, direction)
 
     # ── PnL / margin dispatch (route by symbol, not _active_symbol) ──
 

@@ -81,7 +81,7 @@ class EngineStopRules:
 
         Args:
             positions: 当前持仓字典 {symbol: Position}。
-            close_df: 收盘价 DataFrame（dates x symbols）。
+            close_df: 检查时已知的价格矩阵（开盘撮合时传入开盘价）。
             ts: 当前时间戳。
 
         Returns:
@@ -96,7 +96,7 @@ class EngineStopRules:
                 continue
 
             current_price = float(close_df.at[ts, symbol])
-            if current_price <= 0:
+            if pd.isna(current_price) or current_price <= 0:
                 continue
 
             # 更新移动止损追踪
@@ -111,10 +111,12 @@ class EngineStopRules:
             reason = self._check_single(pos, current_price, symbol)
             if reason:
                 force_close.append((symbol, reason))
-                # 清除追踪状态
-                self._trailing_state.pop(symbol, None)
 
         return force_close
+
+    def on_position_closed(self, symbol: str) -> None:
+        """实际平仓后清除峰值，受 T+1 或跌停阻断时继续追踪。"""
+        self._trailing_state.pop(symbol, None)
 
     def _check_single(
         self, pos: Position, current_price: float, symbol: str

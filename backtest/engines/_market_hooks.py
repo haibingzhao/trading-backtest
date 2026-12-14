@@ -13,11 +13,32 @@ GlobalFutures because composite.py used a suffix-only check) cannot recur.
 from __future__ import annotations
 
 import re
-from typing import Dict, List
+from typing import Dict, List, TypeVar
 
 import pandas as pd
 
 from backtest.models import Position
+
+_T = TypeVar("_T")
+
+
+def rule_symbol(symbol: str) -> str:
+    """Canonical key for rule lookups only. Keep the original data/position key."""
+    key = symbol.upper()
+    if re.fullmatch(r"\d{3,5}\.HK", key):
+        return key.removesuffix(".HK").zfill(5) + ".HK"
+    return key
+
+
+def normalize_rule_map(mapping: dict[str, _T], field_name: str) -> dict[str, _T]:
+    """Reject conflicting aliases so config ordering cannot select a rule."""
+    result: dict[str, _T] = {}
+    for symbol, value in mapping.items():
+        key = rule_symbol(symbol)
+        if key in result and result[key] != value:
+            raise ValueError(f"conflicting {field_name} values for {key}")
+        result[key] = value
+    return result
 
 
 # ── Symbol -> market classification (shared by runner.py + composite.py) ──
@@ -64,11 +85,12 @@ _CN_FUTURES_PRODUCTS = {
 }
 
 
-def _detect_market(code: str) -> str:
+def _detect_market(code: str, *, default: str = "a_share") -> str:
     """Infer market type from symbol format.
 
     Args:
         code: Ticker / symbol string.
+        default: Fallback for unknown codes. Pass "" when validating a declaration.
 
     Returns:
         Market type (a_share/us_equity/hk_equity/crypto/futures/forex);
@@ -77,7 +99,7 @@ def _detect_market(code: str) -> str:
     for pattern, market in _MARKET_PATTERNS:
         if pattern.match(code):
             return market
-    return "a_share"
+    return default
 
 
 def _is_china_futures(code: str) -> bool:
