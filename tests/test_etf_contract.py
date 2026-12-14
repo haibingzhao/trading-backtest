@@ -150,3 +150,56 @@ def test_hk_etf_symbol_lots_for_fills_and_next_order(tmp_path, monkeypatch):
     assert {o["symbol"]: o["estimated_size"] for o in orders["orders"]} == {
         "02800.HK": 2500, "03033.HK": 1000, "03466.HK": 750,
     }
+
+
+def test_versioned_etf_rules_and_evidence(tmp_path, monkeypatch):
+    from pytest import raises
+
+    base = {
+        "etf_market_rules": "cn-hk-1", "source": "auto", "engine": "daily", "interval": "1D",
+        "rebalance_mode": "delta", "market": "HK", "currency": "HKD", "hk_stamp_tax": .001,
+        "lot_sizes": {"02800.HK": 500}, "hk_etf_symbols": ["02800.HK"],
+    }
+    dates = pd.bdate_range("2026-12-01", periods=3)
+    _run_contract(tmp_path, monkeypatch, dates, {"02800.HK": [.2, .2, .2]}, **base)
+    card = json.loads((tmp_path / "run_card.json").read_text())
+    from backtest.run_card import engine_build_sha256
+
+    assert card["engine_capabilities"]["etf_market_rules"] == "cn-hk-1"
+    assert card["engine_capabilities"]["engine_build_sha256"] == engine_build_sha256()
+    assert card["backtest"]["etf_market_rules"] == "cn-hk-1"
+    config = json.loads((tmp_path / "config.json").read_text())
+    for override in (
+        {"etf_market_rules": "future"}, {"lot_sizes": {}}, {"hk_etf_symbols": []},
+        {"codes": ["2800.HK"]}, {"currency": "CNY"}, {"interval": "1m"},
+        {"t0_symbols": ["510300.SH"]}, {"codes": ["02800.HK", "02800.HK"]},
+        {"stamp_tax": 0.01}, {"transfer_fee": 0}, {"t0_symbols": []},
+    ):
+        with raises(ValueError):
+            runner.BacktestConfigSchema(**(config | override))
+    del config["hk_stamp_tax"]
+    with raises(ValueError, match="hk_stamp_tax"):
+        runner.BacktestConfigSchema(**config)
+
+
+def test_versioned_cn_etf_explicit_defaults(tmp_path, monkeypatch):
+    from pytest import raises
+
+    dates = pd.bdate_range("2026-12-01", periods=3)
+    _run_contract(
+        tmp_path, monkeypatch, dates, {"588000.SH": [.2, .2, .2]}, market="CN_A", currency="CNY",
+        interval="1D", engine="daily", etf_market_rules="cn-hk-1", t0_symbols=[], stamp_tax=0., transfer_fee=0.,
+    )
+    summary = json.loads((tmp_path / "run_card.json").read_text())["backtest"]
+    assert summary["stamp_tax"] == summary["transfer_fee"] == 0.
+    assert summary["t0_symbols"] == []
+    config = json.loads((tmp_path / "config.json").read_text())
+    for override in (
+        {"codes": ["588000.SZ"]}, {"t0_symbols": ["518880.SH"]}, {"transfer_fee": .2},
+        {"price_limits": {"00001.HK": .1}}, {"hk_stamp_tax": 0.}, {"lot_sizes": {}},
+    ):
+        with raises(ValueError):
+            runner.BacktestConfigSchema(**(config | override))
+    del config["t0_symbols"]
+    with raises(ValueError, match="t0_symbols"):
+        runner.BacktestConfigSchema(**config)

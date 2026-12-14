@@ -12,6 +12,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Optional
@@ -25,6 +26,7 @@ try:
 except ImportError:
     pass
 
+from backtest.run_card import ETF_MARKET_RULES
 from backtest.loaders.registry import (
     FALLBACK_CHAINS,
     LOADER_REGISTRY,
@@ -68,6 +70,7 @@ class BacktestConfigSchema(BaseModel):
     interval: str = "1D"
     engine: str = "daily"
     market: Optional[_Symbol] = None
+    etf_market_rules: Optional[_Symbol] = None
     lot_sizes: dict[_Symbol, _Lot] = Field(default_factory=dict)
     t0_symbols: list[_Symbol] = Field(default_factory=list)
     stamp_tax_exempt_symbols: list[_Symbol] = Field(default_factory=list)
@@ -184,6 +187,44 @@ class BacktestConfigSchema(BaseModel):
             mismatches = [c for c in self.codes if _detect_market(c, default="") != expected]
             if mismatches:
                 raise ValueError(f"market={self.market!r} does not match codes {mismatches}")
+        return self
+
+    @model_validator(mode="after")
+    def validate_etf_rules(self) -> "BacktestConfigSchema":
+        """Opt-in daily ETF contract. Legacy and non-portfolio runs keep their defaults."""
+        if "etf_market_rules" not in self.model_fields_set:
+            return self
+        if self.etf_market_rules != ETF_MARKET_RULES:
+            raise ValueError("unsupported etf_market_rules version")
+        if (self.source, self.engine, self.interval, self.rebalance_mode) != ("auto", "daily", "1D", "delta"):
+            raise ValueError("ETF market rules require auto/daily/1D/delta")
+        extra = self.model_extra or {}
+        currencies = {"CN_A": "CNY", "HK": "HKD"}
+        if self.market not in currencies or extra.get("currency") != currencies[self.market]:
+            raise ValueError("invalid ETF market/currency")
+        codes = set(self.codes)
+        if len(codes) != len(self.codes):
+            raise ValueError("duplicate ETF codes")
+        if self.market == "CN_A":
+            if not all(re.fullmatch(r"(?:(?:51|56|58)[0-9]{4}\.SH|15[0-9]{4}\.SZ)", c) for c in codes):
+                raise ValueError("expected canonical CN_A ETF codes")
+            if "t0_symbols" not in self.model_fields_set or not set(self.t0_symbols) <= codes:
+                raise ValueError("explicit t0_symbols must be a subset of codes")
+            if len(set(self.t0_symbols)) != len(self.t0_symbols) or not self.price_limits.keys() <= codes:
+                raise ValueError("duplicate or unrelated CN_A rules")
+            if self.model_fields_set & {"lot_sizes", "hk_etf_symbols", "hk_stamp_tax", "stamp_tax_exempt_symbols"}:
+                raise ValueError("unexpected HK rules for CN_A")
+            if any(type(extra.get(k)) not in (float, int) or extra[k] != 0 for k in ("stamp_tax", "transfer_fee")):
+                raise ValueError("CN_A ETF contract requires explicit zero stamp_tax and transfer_fee")
+        else:
+            if not all(re.fullmatch(r"[0-9]{5}\.HK", c) for c in codes):
+                raise ValueError("expected canonical HK ETF codes")
+            if self.lot_sizes.keys() != codes or set(self.hk_etf_symbols) != codes or len(self.hk_etf_symbols) != len(codes):
+                raise ValueError("lot_sizes and hk_etf_symbols must exactly cover codes")
+            if "hk_stamp_tax" not in self.model_fields_set:
+                raise ValueError("explicit hk_stamp_tax is required")
+            if self.model_fields_set & {"t0_symbols", "price_limits", "stamp_tax_exempt_symbols", "stamp_tax", "transfer_fee"}:
+                raise ValueError("unexpected rules for HK ETF portfolio")
         return self
 
     @model_validator(mode="after")

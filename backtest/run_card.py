@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 
 
 SCHEMA_VERSION = "0.1"
+ETF_MARKET_RULES = "cn-hk-1"
 
 # Engine capability marker. Old engine versions silently ignore
 # `rebalance_mode="delta"` (extra="allow" in the config schema), which makes a
@@ -21,6 +22,7 @@ ENGINE_CAPABILITIES = {
     "delta_rebalance": True,
     "rebalance_events_csv": True,
     "capability_version": "delta-1",
+    "etf_market_rules": ETF_MARKET_RULES,
 }
 
 BACKTEST_SUMMARY_KEYS = (
@@ -34,6 +36,9 @@ BACKTEST_SUMMARY_KEYS = (
     "market",
     "currency",
     "rebalance_mode",
+    "etf_market_rules",
+    "stamp_tax",
+    "transfer_fee",
     "lot_sizes",
     "t0_symbols",
     "hk_stamp_tax",
@@ -42,6 +47,17 @@ BACKTEST_SUMMARY_KEYS = (
     "price_limits",
     "engine_version",
 )
+
+
+def engine_build_sha256() -> str:
+    """Identify the installed Python sources independently of caller-supplied version labels."""
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for source in sorted(root.rglob("*.py")):
+        digest.update(source.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def write_run_card(
@@ -79,13 +95,16 @@ def write_run_card(
         if strategy_file.exists() and strategy_file.is_file():
             reproducibility["strategy_hash"] = _file_hash(strategy_file)
 
+    capabilities = dict(ENGINE_CAPABILITIES)
+    if config.get("etf_market_rules") == ETF_MARKET_RULES:
+        capabilities["engine_build_sha256"] = engine_build_sha256()
     card: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": _utc_now(),
         "run_dir": str(run_dir),
         "backtest": _backtest_summary(config),
         "reproducibility": reproducibility,
-        "engine_capabilities": ENGINE_CAPABILITIES,
+        "engine_capabilities": capabilities,
         "data_sources": list(data_sources or []),
         "metrics": _scalar_metrics(metrics),
         "warnings": list(warnings or []),
