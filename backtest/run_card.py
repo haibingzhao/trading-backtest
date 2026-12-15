@@ -46,6 +46,21 @@ BACKTEST_SUMMARY_KEYS = (
     "hk_etf_symbols",
     "price_limits",
     "engine_version",
+    "etf_data_hash",
+    "etf_max_slippage_bps",
+    "benchmark",
+    "commission_rate",
+    "commission_min",
+    "us_commission",
+    "hk_commission",
+    "hk_commission_min",
+    "hk_levy",
+    "hk_settlement",
+    "slippage",
+    "slippage_us",
+    "slippage_hk",
+    "no_trade_band_pct",
+    "no_trade_band_max_pct",
 )
 
 
@@ -96,8 +111,17 @@ def write_run_card(
             reproducibility["strategy_hash"] = _file_hash(strategy_file)
 
     capabilities = dict(ENGINE_CAPABILITIES)
-    if config.get("etf_market_rules") == ETF_MARKET_RULES:
+    if config.get("etf_market_rules") == ETF_MARKET_RULES or "etf_frozen_bars" in config:
         capabilities["engine_build_sha256"] = engine_build_sha256()
+    if "etf_frozen_bars" in config:
+        import platform
+        from importlib.metadata import version
+
+        capabilities["etf_ledger"] = "frozen-daily-v1"
+        reproducibility["dependencies"] = {
+            "python": platform.python_version(),
+            **{name: version(name) for name in ("pandas", "numpy", "pydantic", "scipy")},
+        }
     card: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": _utc_now(),
@@ -156,7 +180,11 @@ def _file_hash(path: Path) -> str:
 
 
 def _backtest_summary(config: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: config.get(key) for key in BACKTEST_SUMMARY_KEYS if key in config}
+    summary = {key: config.get(key) for key in BACKTEST_SUMMARY_KEYS if key in config}
+    if "etf_frozen_bars" in config:
+        summary["etf_rebalance_interval"] = config.get("etf_rebalance_interval", 1)
+        summary["etf_reduce_only_dates"] = config.get("etf_reduce_only_dates", [])
+    return summary
 
 
 def _scalar_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:

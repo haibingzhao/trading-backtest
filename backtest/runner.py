@@ -557,7 +557,15 @@ def main(run_dir: Path) -> None:
     # Data: auto split vs single loader
     interval = config.get("interval", "1D")
 
-    if source == "auto":
+    if "etf_frozen_bars" in config or "etf_data_hash" in config:
+        from backtest.etf_snapshot import frozen_frames
+        try:
+            data_map = frozen_frames(config)
+        except (ValueError, TypeError, OverflowError) as exc:
+            print(json.dumps({"error": f"Invalid frozen ETF inputs: {exc}"}))
+            sys.exit(1)
+        config["_run_card_effective_sources"] = ["etf_frozen_bars"]
+    elif source == "auto":
         data_map = _fetch_auto(codes, config, interval)
     else:
         codes = _normalize_codes(codes, source)

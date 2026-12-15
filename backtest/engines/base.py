@@ -34,6 +34,8 @@ from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
 from backtest.engines._market_hooks import _detect_market
+from backtest.engines.etf_execution import EtfLedger
+from backtest.etf_snapshot import validate_targets
 from backtest.loaders.base import is_etf_listed, with_pre_close
 from backtest.loaders.rsshub_events import (
     FeedSpec,
@@ -288,6 +290,7 @@ class BaseEngine(ABC):
         self.initial_capital: float = config.get("initial_cash", 1_000_000)
         self.default_leverage: float = config.get("leverage", 1.0)
         self.capital: float = self.initial_capital
+        self._ledger = EtfLedger(config) if "etf_frozen_bars" in config else None
         self.positions: Dict[str, Position] = {}
         self.trades: List[TradeRecord] = []
         # Delta-mode adjustment events (both buys and sells). Kept separate
@@ -483,7 +486,11 @@ class BaseEngine(ABC):
         data_map = _maybe_enrich_events(data_map, config)
 
         # 2. Generate signals
-        signal_map = signal_engine.generate(data_map)
+        # Frozen execution always trades the checked frames, even if the
+        # strategy computes derived fields or modifies its local input.
+        signal_map = signal_engine.generate(
+            {c: df.copy() for c, df in data_map.items()} if self._ledger else data_map
+        )
         if not isinstance(signal_map, dict):
             print(json.dumps({"error": (
                 f"SignalEngine.generate() must return Dict[str, pd.Series], "
@@ -498,6 +505,8 @@ class BaseEngine(ABC):
                     "expected pd.Series. Each value must be a pandas Series with DatetimeIndex."
                 )}))
                 sys.exit(1)
+        if self._ledger:
+            validate_targets(signal_map, data_map)
         valid_codes = sorted(c for c in signal_map if c in data_map)
         if not valid_codes:
             print(json.dumps({"error": "No valid signals generated"}))
@@ -529,7 +538,15 @@ class BaseEngine(ABC):
 
         # ── External benchmark fetch ──────────────────────────────────────────
         bench_ticker = config.get("benchmark")
-        if bench_ticker and bench_ticker != "auto":
+        if self._ledger:
+            # A per-scenario mean of selected symbols is not a shared benchmark.
+            if bench_ticker:
+                frame = loader.fetch([bench_ticker], config["start_date"], config["end_date"])[bench_ticker]
+                bench_ret = frame["close"].pct_change().fillna(0.0)
+                benchmark_metadata["benchmark_ticker"] = bench_ticker
+            else:
+                bench_ret = pd.Series(float("nan"), index=dates)
+        elif bench_ticker and bench_ticker != "auto":
             from backtest.benchmark import resolve_benchmark
             bench_result = resolve_benchmark(
                 strategy_codes=codes,
@@ -552,6 +569,11 @@ class BaseEngine(ABC):
         # 6. Metrics
         m = calc_metrics(equity_series, self.trades, self.initial_capital, bars_per_year, bench_ret)
         m.update(benchmark_metadata)
+        if self._ledger:
+            m.update(self._ledger.metrics(equity_series, target_pos))
+            if not bench_ticker:
+                m.update(benchmark_return=None, excess_return=None, information_ratio=None)
+            m["etf_excess_return"] = m["excess_return"]
         m["by_symbol"] = by_symbol_stats(self.trades)
         m["by_exit_reason"] = by_exit_reason_stats(self.trades)
 
@@ -622,8 +644,8 @@ class BaseEngine(ABC):
                 except Exception as exc:
                     logger.warning("Lot-size analysis failed: %s", exc)
 
-            # 8c. Next order recommendation
-            next_order = self._compute_next_order(signal_map, data_map, valid_codes)
+            # A counterfactual stress run has no actionable next order.
+            next_order = None if self._ledger else self._compute_next_order(signal_map, data_map, valid_codes)
             if next_order:
                 m["next_order"] = next_order
                 no_path = _art_dir / "next_order.json"
@@ -686,18 +708,24 @@ class BaseEngine(ABC):
                         self._close_position(sym, price, ts, reason)
 
             # b. Rebalance each symbol to target weight
-            equity = self._calc_equity(open_df, ts)
-            for c in codes:
-                if c in stopped:
-                    continue  # no immediate re-entry or increase during a blocked exit
-                try:
-                    target_w = float(target_pos.at[ts, c]) if ts in target_pos.index else 0.0
-                    self._rebalance(c, target_w, data_map.get(c), ts, equity)
-                except Exception as exc:
-                    logger.warning("Rebalance failed for %s at %s: %s", c, ts, exc)
+            if self._ledger:
+                if i > 0:
+                    self._ledger.execute(self, ts, target_pos.loc[ts], data_map, dates[i - 1])
+            else:
+                equity = self._calc_equity(open_df, ts)
+                for c in codes:
+                    if c in stopped:
+                        continue  # no immediate re-entry or increase during a blocked exit
+                    try:
+                        target_w = float(target_pos.at[ts, c]) if ts in target_pos.index else 0.0
+                        self._rebalance(c, target_w, data_map.get(c), ts, equity)
+                    except Exception as exc:
+                        logger.warning("Rebalance failed for %s at %s: %s", c, ts, exc)
 
             # c. Record equity snapshot
             snap_equity = self._calc_equity(close_df, ts)
+            if self._ledger:
+                self._ledger.mark(self, ts, target_pos.loc[ts], close_df.loc[ts], snap_equity)
             total_unrealized = 0.0
             for p in self.positions.values():
                 cp = self._safe_price(close_df, ts, p.symbol, p.entry_price)
@@ -720,6 +748,8 @@ class BaseEngine(ABC):
             for c in list(self.positions.keys()):
                 price = self._safe_price(close_df, last_ts, c, self.positions[c].entry_price)
                 self._close_position(c, price, last_ts, "end_of_backtest")
+                if self._ledger:
+                    self._ledger.technical_exit(self, last_ts, c, price)
 
     def _calc_equity(self, close_df: pd.DataFrame, ts: pd.Timestamp) -> float:
         """Total equity = free cash + sum(margin + unrealised) per position."""
@@ -786,19 +816,26 @@ class BaseEngine(ABC):
                 if target_dir == 1 and raw_size > 0:
                     self._record_lot_order(symbol, ts, slipped, 0)
                 return
-            size, comm = self._fund_entry(symbol, target_dir, size, slipped, ts)
-            if size <= 0:
-                return
-            self.positions[symbol] = Position(
-                symbol=symbol,
-                direction=target_dir,
-                entry_price=slipped,
-                entry_time=ts,
-                size=size,
-                leverage=leverage,
-                entry_bar_idx=self._bar_idx,
-                entry_commission=comm,
-            )
+            self._open_position(symbol, target_dir, size, slipped, ts)
+
+    def _open_position(
+        self, symbol: str, direction: int, size: float, price: float, ts: pd.Timestamp,
+    ) -> float:
+        """Book an opening fill once, after market, limit, and lot checks."""
+        size, comm = self._fund_entry(symbol, direction, size, price, ts)
+        if size <= 0:
+            return 0.0
+        self.positions[symbol] = Position(
+            symbol=symbol,
+            direction=direction,
+            entry_price=price,
+            entry_time=ts,
+            size=size,
+            leverage=self.default_leverage,
+            entry_bar_idx=self._bar_idx,
+            entry_commission=comm,
+        )
+        return size
 
     def _trade_timestamp(self, ts: pd.Timestamp) -> str:
         """Keep daily CSVs date-only and retain execution times for intraday audits."""
@@ -829,7 +866,7 @@ class BaseEngine(ABC):
         total, comm = cost(size)
         budget = self.capital + 2 * math.ulp(self.capital)
         if total > budget:
-            if _detect_market(symbol, default="") in {"a_share", "hk_equity"}:
+            if self._ledger or _detect_market(symbol, default="") in {"a_share", "hk_equity"}:
                 # Fees include minimums and rounded stamp duty. Reserving the
                 # full requested fee can wrongly eliminate an affordable lot.
                 lot = self.min_lot(symbol, price)
@@ -1253,8 +1290,10 @@ class BaseEngine(ABC):
         for name in ("equity.csv", "positions.csv", "trades.csv", "metrics.csv",
                      "chart_data.json", "report.html", "validation.json",
                      "rolling_monitor.json", "lot_size_impact.json", "lot_size_orders.csv",
-                     "next_order.json", "rebalance_events.csv"):
+                     "next_order.json", "rebalance_events.csv", "actual_positions.csv", "fills.csv"):
             (out / name).unlink(missing_ok=True)
+        if self._ledger:
+            self._ledger.write(out)
 
         # OHLCV per symbol
         for code, df in data_map.items():
@@ -1269,7 +1308,7 @@ class BaseEngine(ABC):
             "equity": equity_series,
             "drawdown": dd,
             "benchmark_equity": bench_equity.reindex(dates),
-            "active_ret": port_ret - bench_ret.reindex(dates).fillna(0.0),
+            "active_ret": port_ret - (bench_ret if self._ledger else bench_ret.reindex(dates).fillna(0.0)),
         }, index=dates)
         eq_df.index.name = "timestamp"
         eq_df.to_csv(out / "equity.csv")

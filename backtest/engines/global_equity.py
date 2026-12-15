@@ -63,6 +63,7 @@ class GlobalEquityEngine(BaseEngine):
         self.slippage_hk: float = config.get("slippage_hk", 0.001)
         self.hk_stamp_tax: float = config.get("hk_stamp_tax", 0.001)
         self.hk_commission: float = config.get("hk_commission", 0.00015)
+        self.hk_commission_min: float = config.get("hk_commission_min", 0.0)
         self.hk_levy: float = config.get("hk_levy", 0.0000565)
         self.hk_settlement: float = config.get("hk_settlement", 0.00002)
         self.lot_sizes = normalize_rule_map(config.get("lot_sizes", {}), "lot_sizes")
@@ -90,12 +91,14 @@ class GlobalEquityEngine(BaseEngine):
         if self.market == "hk":
             lot = int(self.min_lot(symbol, price))
             return floor_to_lot(raw_size, lot)
+        if "etf_frozen_bars" in self.config:
+            return floor_to_lot(raw_size, 1)
         return round(max(raw_size, 0.0), 2)
 
     def min_lot(self, symbol: str, price: float) -> float:
         """Warn at most once per missing symbol per run."""
         if self.market != "hk":
-            return 0.01
+            return 1 if "etf_frozen_bars" in self.config else 0.01
         code = self._hk_symbol(symbol)
         if code in self.lot_sizes:
             return self.lot_sizes[code]
@@ -114,7 +117,7 @@ class GlobalEquityEngine(BaseEngine):
         """
         if self.market == "hk":
             notional = size * price
-            comm = notional * self.hk_commission       # broker commission
+            comm = max(notional * self.hk_commission, self.hk_commission_min)
             if self.hk_stamp_tax and self._hk_symbol(symbol) not in self.stamp_tax_exempt_symbols:
                 # Multiply decimals before rounding: a binary-float overshoot
                 # at an exact HKD boundary would charge an extra dollar.
