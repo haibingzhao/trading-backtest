@@ -516,6 +516,17 @@ def main(run_dir: Path) -> None:
 
     raw_config = json.loads(config_path.read_text(encoding="utf-8"))
 
+    # Counterfactuals use frozen account inputs and limit orders only. There
+    # is no user signal code, strategy import or market-data fetch on this path.
+    if isinstance(raw_config, dict) and raw_config.get("engine") == "ETF_SHADOW_REPLAY":
+        from backtest.engines.etf_shadow import write_shadow_result
+        try:
+            write_shadow_result(run_dir, raw_config)
+        except (TypeError, ValueError, KeyError, ArithmeticError):
+            print(json.dumps({"error": "Invalid ETF shadow replay inputs"}))
+            sys.exit(1)
+        return
+
     # Validate config schema
     try:
         BacktestConfigSchema(**raw_config)
