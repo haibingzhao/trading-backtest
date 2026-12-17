@@ -76,6 +76,30 @@ def _validate_execution(config: dict) -> None:
         raise ValueError("etf_reduce_only_dates must be sorted, unique signal days")
 
 
+def _listed_from(config: dict, required: set[str], start: str, end: str) -> dict[str, str]:
+    """Parse the explicit late-listing declarations (never inferred from the panel).
+
+    Only symbols declared here may carry a tail-subset calendar. The declared day
+    must lie strictly after start_date and within the window; anything earlier
+    must go through the full-equality path instead.
+    """
+    listed = config.get("etf_listed_from") or {}
+    if not isinstance(listed, dict):
+        raise ValueError("etf_listed_from must map symbols to ISO listing days")
+    if unknown := listed.keys() - required:
+        raise ValueError(f"etf_listed_from symbols outside the frozen pool: {sorted(unknown)}")
+    for symbol, day in listed.items():
+        _day(day)
+        if day <= start:
+            raise ValueError(
+                f"etf_listed_from for {symbol} must be after start_date; "
+                "earlier listings use the full-calendar path"
+            )
+        if day > end:
+            raise ValueError(f"etf_listed_from for {symbol} is outside the backtest window")
+    return listed
+
+
 def frozen_frames(config: dict) -> dict[str, pd.DataFrame]:
     """Check the entire frozen pool, then expose only tradable dates for this scenario.
 
@@ -97,7 +121,9 @@ def frozen_frames(config: dict) -> dict[str, pd.DataFrame]:
         required.add(benchmark)
     if missing := required - pool.keys():
         raise ValueError(f"frozen ETF symbols missing: {sorted(missing)}")
+    listed = _listed_from(config, required, start, end)
     result: dict[str, pd.DataFrame] = {}
+    required_frames: dict[str, pd.DataFrame] = {}
     for symbol, rows in sorted(pool.items()):
         if not re.fullmatch(r"[A-Za-z0-9.^_-]+", symbol) or not isinstance(rows, list) or not rows:
             raise ValueError(f"invalid frozen ETF series: {symbol}")
@@ -127,12 +153,38 @@ def frozen_frames(config: dict) -> dict[str, pd.DataFrame]:
             frame = with_pre_close(frame).loc[start:end]
             if len(frame) < 2:
                 raise ValueError(f"insufficient frozen sessions for {symbol}")
-            if result:
-                expected = next(iter(result.values())).index
-                if not frame.index.equals(expected):
-                    mismatch = expected.symmetric_difference(frame.index)[0]
-                    raise ValueError(f"frozen ETF calendar mismatch for {symbol} on {mismatch.date()}")
+            required_frames[symbol] = frame
             result[symbol] = frame
+
+    # The base calendar comes from a full-window (undeclared) required symbol,
+    # never from a late-listed one, regardless of sort order.
+    base_index: pd.DatetimeIndex | None = None
+    for symbol in sorted(required_frames):
+        if symbol not in listed:
+            base_index = required_frames[symbol].index
+            break
+    if base_index is None:
+        # Every required symbol is late-listed: use the longest calendar.
+        base_index = max((f.index for f in required_frames.values()), key=len)
+    for symbol in sorted(required_frames):
+        frame = required_frames[symbol]
+        if symbol in listed:
+            # Late-listed symbol: its calendar must be exactly the base
+            # calendar's tail from the declared listing day. Holes after
+            # listing, tail truncation and declaration drift all fail here.
+            expected = base_index[base_index >= pd.Timestamp(listed[symbol])]
+            if len(expected) < 2:
+                raise ValueError(f"insufficient frozen sessions for {symbol}")
+            if not frame.index.equals(expected):
+                mismatch = expected.symmetric_difference(frame.index)
+                day = mismatch[0] if len(mismatch) else frame.index[0]
+                raise ValueError(
+                    f"frozen ETF calendar mismatch for {symbol} on {day.date()} "
+                    f"(declared listed_from {listed[symbol]})"
+                )
+        elif not frame.index.equals(base_index):
+            mismatch = base_index.symmetric_difference(frame.index)[0]
+            raise ValueError(f"frozen ETF calendar mismatch for {symbol} on {mismatch.date()}")
     if digest.hexdigest() != config.get("etf_data_hash"):
         raise ValueError("etf_data_hash mismatch")
     days = next(iter(result.values())).index.strftime("%Y-%m-%d")
@@ -141,7 +193,10 @@ def frozen_frames(config: dict) -> dict[str, pd.DataFrame]:
     return result
 
 
-def validate_targets(signals: dict[str, pd.Series], frames: dict[str, pd.DataFrame]) -> None:
+def validate_targets(
+    signals: dict[str, pd.Series], frames: dict[str, pd.DataFrame],
+    listed_from: dict[str, str] | None = None,
+) -> None:
     """Reject bad signals *before* the generic aligner can normalize or zero-fill them."""
     if signals.keys() != frames.keys():
         raise ValueError("frozen ETF target symbols do not match the selected pool")
@@ -150,5 +205,8 @@ def validate_targets(signals: dict[str, pd.Series], frames: dict[str, pd.DataFra
                 or not pd.api.types.is_numeric_dtype(series)
                 or series.isna().any() or not series.between(0, 1).all()):
             raise ValueError(f"invalid frozen ETF target weights or dates for {symbol}")
-    if (pd.DataFrame(signals).sum(axis=1) > 1.0 + 1e-12).any():
+    # Late-listed symbols have no pre-listing weights; those days count as 0
+    # in the gross check instead of poisoning the whole row with NaN.
+    gross = pd.DataFrame(signals).fillna(0.0) if listed_from else pd.DataFrame(signals)
+    if (gross.sum(axis=1) > 1.0 + 1e-12).any():
         raise ValueError("frozen ETF portfolio exceeds 100% gross")

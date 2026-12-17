@@ -75,6 +75,11 @@ cli = [
     "rich>=13.0.0",
 ]
 
+# Test tooling
+dev = [
+    "pytest>=8.0",
+]
+
 # All optional dependencies
 all = [
     "trading-backtest[a-share,global-equity,crypto,futu,cli]",

@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Frozen ETF contract supports late-listed symbols (tail-subset calendar): a new
+  optional `etf_listed_from` config map (`{symbol: ISO listing day}`) lets a declared
+  symbol's trading calendar be the base calendar's tail from its listing day. Before
+  listing the symbol is untradable — positive intents are rejected with reason
+  `not_listed`, positions stay 0, valuation contribution is 0, and no NaN reaches
+  metrics/equity/actual_positions. Undeclared symbols keep the full-equality check;
+  mid-calendar holes and tail truncation are still rejected. The listing day must equal
+  the panel's first bar and fall within `(start_date, end_date]`.
+- `etf_listed_from` is echoed in the run card `backtest` summary for audit.
+- `pytest` dev extra (`pip install -e "trading-backtest[dev]"`) and a DEVELOPMENT.md
+  testing section.
+
+### Changed
+
+- `etf_ledger` capability version bumped `frozen-daily-v1` → `frozen-daily-v2`
+  (semantic change: new config field + new rejection reason). Kotlin callers must
+  update their expected version and pin the new `engine_build_sha256`.
+- `etf_data_hash` algorithm is unchanged; `etf_listed_from` is config-only and does
+  not enter the hash.
+
 ## [0.1.0] - 2025-07-25
 
 ### Added

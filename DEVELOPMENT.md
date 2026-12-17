@@ -40,6 +40,21 @@ source trading-backtest/.venv/bin/activate
 trading-backtest/.venv/bin/python <脚本>
 ```
 
+## 运行测试
+
+测试依赖 pytest（已写入 `pyproject.toml` 的 `dev` extra）：
+
+```bash
+# 安装测试依赖
+trading-backtest/.venv/bin/pip install --trusted-host pypi.org --trusted-host files.pythonhosted.org -e "trading-backtest[dev]"
+
+# 全量测试（从 trading-backtest 目录运行）
+cd trading-backtest && .venv/bin/python -m pytest tests/
+
+# 冻结 ETF 契约套件
+cd trading-backtest && .venv/bin/python -m pytest tests/test_etf_frozen.py
+```
+
 ## 运行回测
 
 ### 基本用法

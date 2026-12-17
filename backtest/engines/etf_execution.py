@@ -93,6 +93,10 @@ class EtfLedger:
         if not pos and weight == 0:
             return None
         ref = float(bar["pre_close"])
+        if not math.isfinite(ref):
+            # Listing-day first bar has no prior close (the ETF did not exist
+            # before). Size the opening order at the listing-day open instead.
+            ref = float(bar["open"])
         target = engine.round_size(weight * self.previous_nav / ref, ref, symbol=symbol)
         delta = target - (pos.size if pos else 0)
         if delta > 0 and reduce_only:
@@ -138,6 +142,19 @@ class EtfLedger:
         # _align has already shifted the prior close's targets onto this open.
         # Count trading sessions from the first positive signal, even if its
         # order is rejected. On intervening days, carry shares and mark NAV.
+        # Pre-listing sessions are calendar facts, independent of the
+        # rebalance-interval phase. A positive intent whose execution open
+        # has no bar yet (the session before listing) is rejected as
+        # not_listed; without an intent the symbol stays out of the ledger.
+        for symbol in target.index:
+            if ts not in frames[symbol].index:
+                if engine.positions.get(symbol):
+                    raise ValueError(
+                        f"ETF position before listing for {symbol} on {ts}"
+                    )
+                weight = float(target.get(symbol, 0.0))
+                if weight > 0:
+                    self._record(engine, ts, symbol, weight, "not_listed")
         if self.first_target is None:
             if not (target > 0).any():
                 return
@@ -145,10 +162,17 @@ class EtfLedger:
         if (engine._bar_idx - self.first_target) % self.interval:
             return
         reduce_only = signal_date.date().isoformat() in self.reduce_only
-        orders = [
-            order for symbol, weight in target.items()
-            if (order := self._order(engine, symbol, weight, ts, frames[symbol].loc[ts], reduce_only))
-        ]
+        orders = []
+        for symbol, weight in target.items():
+            if ts not in frames[symbol].index:
+                # Pre-listing intent already recorded above. Zero the aligned
+                # target so mark() books a 0 target weight (not NaN) and no
+                # order is ever sized on a missing bar.
+                target[symbol] = 0.0
+                continue
+            order = self._order(engine, symbol, weight, ts, frames[symbol].loc[ts], reduce_only)
+            if order is not None:
+                orders.append(order)
         for order in orders:
             if order.delta >= 0:
                 continue
@@ -195,6 +219,11 @@ class EtfLedger:
             if qty != (actual.size if actual else 0) or qty < 0:
                 raise ValueError(f"ETF share reconciliation failed on {ts} for {symbol}")
             price = float(close[symbol])
+            if not math.isfinite(price):
+                if qty:
+                    raise ValueError(f"ETF missing close for held {symbol} on {ts}")
+                # Not listed yet: zero valuation contribution, never NaN NAV.
+                price = 0.0
             value = qty * price
             gross += value
             self.holdings.append({

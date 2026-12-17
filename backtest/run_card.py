@@ -47,6 +47,7 @@ BACKTEST_SUMMARY_KEYS = (
     "price_limits",
     "engine_version",
     "etf_data_hash",
+    "etf_listed_from",
     "etf_max_slippage_bps",
     "benchmark",
     "commission_rate",
@@ -117,7 +118,7 @@ def write_run_card(
         import platform
         from importlib.metadata import version
 
-        capabilities["etf_ledger"] = "frozen-daily-v1"
+        capabilities["etf_ledger"] = "frozen-daily-v2"
         reproducibility["dependencies"] = {
             "python": platform.python_version(),
             **{name: version(name) for name in ("pandas", "numpy", "pydantic", "scipy")},

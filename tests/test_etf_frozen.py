@@ -15,10 +15,10 @@ from backtest.run_card import engine_build_sha256
 DATES = [str(day.date()) for day in pd.bdate_range("2026-10-06", periods=7)]
 
 
-def bars(prices):
+def bars(prices, dates=None):
     return [
         dict(date=date, open=p, high=p, low=p, close=p, volume=12_000)
-        for date, p in zip(DATES, prices, strict=True)
+        for date, p in zip(dates if dates is not None else DATES, prices, strict=True)
     ]
 
 
@@ -65,7 +65,8 @@ def run(directory, monkeypatch, pool, targets, **options):
     assert card["backtest"]["etf_rebalance_interval"] == settings.get("etf_rebalance_interval", 1)
     assert card["backtest"]["etf_reduce_only_dates"] == settings.get("etf_reduce_only_dates", [])
     assert card["engine_capabilities"]["engine_build_sha256"] == engine_build_sha256()
-    assert card["engine_capabilities"]["etf_ledger"] == "frozen-daily-v1"
+    assert card["engine_capabilities"]["etf_ledger"] == "frozen-daily-v2"
+    assert card["backtest"].get("etf_listed_from", {}) == settings.get("etf_listed_from", {})
     assert card["metrics"]["etf_reconciled"] is True
     assert card["data_sources"] == ["etf_frozen_bars"]
     artifacts = directory / "artifacts"
@@ -222,3 +223,132 @@ def test_reduce_only_signal_blocks_next_open_buys_but_allows_sells(tmp_path, mon
     assert actual[actual.code == "AAA.US"].qty.tolist() == [0, 400, 200, 200, 300, 300, 300]
     assert actual[actual.code == "BBB.US"].qty.tolist() == [0, 0, 0, 0, 400, 400, 400]
     assert fills[fills.reason == "reduce_only"].timestamp.tolist() == [DATES[2], DATES[3], DATES[3]]
+
+
+# ── Late-listed (tail-subset calendar) contract: etf_listed_from ──────────────
+
+
+def late_pool():
+    """AAA.US full window; LATE.US only the last 4 sessions (listed DATES[3])."""
+    return {
+        "AAA.US": bars([10] * 7),
+        "LATE.US": bars([20] * 4, DATES[3:]),
+    }
+
+
+def test_late_listed_tail_subset_accepted_with_matching_hash():
+    pool = late_pool()
+    cfg = config(pool, pool, etf_listed_from={"LATE.US": DATES[3]})
+    frames = frozen_frames(cfg)  # etf_data_hash check included
+    assert len(frames["AAA.US"]) == 7
+    assert len(frames["LATE.US"]) == 4
+    assert frames["LATE.US"].index[0] == pd.Timestamp(DATES[3])
+
+
+def test_late_listed_undeclared_still_calendar_mismatch():
+    pool = late_pool()
+    with pytest.raises(ValueError, match="calendar mismatch"):
+        frozen_frames(config(pool, pool))
+
+
+@pytest.mark.parametrize("listed_day", ["2026-10-08", "2026-10-12", "2026-10-05", DATES[0]])
+def test_late_listed_declaration_must_match_panel_and_window(listed_day):
+    pool = late_pool()
+    cfg = config(pool, pool, etf_listed_from={"LATE.US": listed_day})
+    with pytest.raises(ValueError):
+        frozen_frames(cfg)
+
+
+def test_late_listed_hole_after_listing_still_rejected():
+    pool = late_pool()
+    pool["LATE.US"].pop(1)  # remove DATES[4], a session AFTER listing
+    cfg = config(pool, pool, etf_listed_from={"LATE.US": DATES[3]})
+    with pytest.raises(ValueError, match="calendar mismatch"):
+        frozen_frames(cfg)
+
+
+def test_late_listed_tail_truncation_still_rejected():
+    pool = late_pool()
+    pool["LATE.US"].pop()  # window end missing: data not fetched to the end
+    cfg = config(pool, pool, etf_listed_from={"LATE.US": DATES[3]})
+    with pytest.raises(ValueError, match="calendar mismatch"):
+        frozen_frames(cfg)
+
+
+def test_late_listed_unknown_symbol_rejected():
+    pool = late_pool()
+    cfg = config(pool, pool, etf_listed_from={"NOPE.US": DATES[3]})
+    with pytest.raises(ValueError, match="outside the frozen pool"):
+        frozen_frames(cfg)
+
+
+def _assert_clean_ledger(directory, metrics, actual):
+    assert metrics["etf_reconciled"] is True
+    equity = pd.read_csv(directory / "artifacts" / "equity.csv")
+    assert not actual.isna().any().any()
+    assert not equity.select_dtypes("number").isin([float("inf"), float("-inf")]).any().any()
+    # mark() enforces cash + gross == nav every session; re-check from the ledger.
+    grouped = actual.groupby("timestamp")
+    assert (grouped.market_value.sum() + grouped.cash.first() - grouped.equity.first()).abs().max() < 1e-6
+
+
+def test_late_listed_us_pre_listing_orders_rejected_and_zero_positions(tmp_path, monkeypatch):
+    pool = late_pool()
+    metrics, actual, fills = run(tmp_path, monkeypatch, pool, {
+        "AAA.US": [.5, .5, .5, .2, .2, .2, .2],
+        "LATE.US": [.3, .3, .3, .3],
+    }, etf_listed_from={"LATE.US": DATES[3]})
+    late = actual[actual.code == "LATE.US"].sort_values("timestamp")
+    assert late[late.timestamp < DATES[3]].qty.tolist() == [0, 0, 0]
+    assert late[late.timestamp < DATES[3]].market_value.eq(0).all()
+    rejected = fills[fills.reason == "not_listed"]
+    assert rejected.timestamp.tolist() == [DATES[1], DATES[2]]
+    assert rejected.status.eq("REJECTED").all() and rejected.qty.eq(0).all()
+    buys = fills[(fills.code == "LATE.US") & (fills.status.isin(["FILLED", "PARTIAL"]))]
+    assert buys.timestamp.iloc[0] == DATES[3]  # first buy at the listing-day open
+    # The standing allocation intent is expressed on the pre-listing base
+    # sessions (no bar -> not_listed); the listing-day open fills normally.
+    _assert_clean_ledger(tmp_path, metrics, actual)
+
+
+def test_late_listed_hk_lot50_pre_listing_rejection(tmp_path, monkeypatch):
+    pool = {
+        "02800.HK": bars([20] * 7),
+        "03466.HK": bars([10] * 4, DATES[3:]),
+    }
+    metrics, actual, fills = run(
+        tmp_path, monkeypatch, pool,
+        {"02800.HK": [.5] * 7, "03466.HK": [.3] * 4},
+        market="HK", currency="HKD", etf_market_rules="cn-hk-1",
+        lot_sizes={"02800.HK": 500, "03466.HK": 50},
+        hk_stamp_tax=.001, hk_etf_symbols=["02800.HK", "03466.HK"],
+        hk_commission=0, hk_levy=0, hk_settlement=0, slippage_hk=0,
+        etf_listed_from={"03466.HK": DATES[3]},
+    )
+    late = actual[actual.code == "03466.HK"].sort_values("timestamp")
+    assert late[late.timestamp < DATES[3]].qty.tolist() == [0, 0, 0]
+    assert fills[fills.reason == "not_listed"].timestamp.tolist() == [DATES[1], DATES[2]]
+    held = late[late.qty > 0]
+    assert len(held) and (held.qty % 50 == 0).all()
+    _assert_clean_ledger(tmp_path, metrics, actual)
+
+
+def test_late_listed_cn_a_t1_and_commission_unchanged(tmp_path, monkeypatch):
+    pool = {
+        "510300.SH": bars([4] * 7),
+        "159995.SZ": bars([1] * 4, DATES[3:]),
+    }
+    metrics, actual, fills = run(
+        tmp_path, monkeypatch, pool,
+        {"510300.SH": [.5] * 7, "159995.SZ": [.3] * 4},
+        market="CN_A", currency="CNY", etf_market_rules="cn-hk-1", t0_symbols=[],
+        commission_rate=0.005, stamp_tax=0.0, transfer_fee=0.0, slippage=0,
+        etf_listed_from={"159995.SZ": DATES[3]},
+    )
+    late = actual[actual.code == "159995.SZ"].sort_values("timestamp")
+    assert late[late.timestamp < DATES[3]].qty.tolist() == [0, 0, 0]
+    assert fills[fills.reason == "not_listed"].timestamp.tolist() == [DATES[1], DATES[2]]
+    held = late[late.qty > 0]
+    assert len(held) and (held.qty % 100 == 0).all()
+    assert metrics["etf_fees"] > 0  # 0.5% commission path still active
+    _assert_clean_ledger(tmp_path, metrics, actual)

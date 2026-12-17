@@ -101,6 +101,8 @@ def _align(
     signal_map: Dict[str, pd.Series],
     codes: List[str],
     optimizer: Optional[Callable] = None,
+    frozen: bool = False,
+    listed_from: Optional[Dict[str, str]] = None,
 ) -> tuple:
     """Build aligned date index, close matrix, target-position matrix, return matrix.
 
@@ -120,6 +122,7 @@ def _align(
     for c in codes:
         all_dates.update(data_map[c].index)
     dates = pd.DatetimeIndex(sorted(all_dates))
+    listed_from = listed_from or {}
 
     close = pd.DataFrame(index=dates, columns=codes, dtype=float)
     for c in codes:
@@ -144,8 +147,31 @@ def _align(
         # Shift on each symbol's OWN trading calendar, then ffill to unified
         own_dates = data_map[c].index
         raw = signal_map[c].reindex(own_dates).fillna(0.0).clip(-1.0, 1.0)
-        shifted = raw.shift(1).fillna(0.0)
-        pos[c] = shifted.reindex(dates).ffill(limit=ffill_limit).fillna(0.0)
+        if frozen and listed_from:
+            # Late-listed contract: targets execute at the next BASE-calendar
+            # open. Shift on the symbol's own calendar, then place values on the
+            # base calendar BY POSITION (label-aligned assignment would silently
+            # re-align). Only active when a listing is declared, so legacy frozen
+            # runs without etf_listed_from keep their exact prior alignment.
+            shifted = raw.shift(1).fillna(0.0)
+            values = [0.0] * len(dates)
+            for slot, value in zip(dates.get_indexer(shifted.index), shifted.to_numpy()):
+                if slot >= 0:
+                    values[slot] = value
+            if c in listed_from and len(raw):
+                # Late-listed: the allocation intent is standing from the first
+                # signal, so express it on the pre-listing base sessions AND on
+                # the listing-day open itself (the own-calendar shift leaves
+                # that first session at 0). The ledger rejects the pre-listing
+                # opens as not_listed (no bar yet); the listing-day open fills.
+                first_slot = int(dates.get_indexer(raw.index[:1])[0])
+                if first_slot >= 0:
+                    for i in range(first_slot + 1):
+                        values[i] = float(raw.iloc[0])
+            pos[c] = values
+        else:
+            shifted = raw.shift(1).fillna(0.0)
+            pos[c] = shifted.reindex(dates).ffill(limit=ffill_limit).fillna(0.0)
 
     ret = close.pct_change().fillna(0.0)
 
@@ -506,7 +532,7 @@ class BaseEngine(ABC):
                 )}))
                 sys.exit(1)
         if self._ledger:
-            validate_targets(signal_map, data_map)
+            validate_targets(signal_map, data_map, config.get("etf_listed_from"))
         valid_codes = sorted(c for c in signal_map if c in data_map)
         if not valid_codes:
             print(json.dumps({"error": "No valid signals generated"}))
@@ -515,7 +541,8 @@ class BaseEngine(ABC):
         # 3. Pre-compute target weights (with optimizer)
         opt_fn = _load_optimizer(config)
         dates, close_df, target_pos, ret_df = _align(
-            data_map, signal_map, valid_codes, optimizer=opt_fn,
+            data_map, signal_map, valid_codes, optimizer=opt_fn, frozen=bool(self._ledger),
+            listed_from=config.get("etf_listed_from"),
         )
 
         # Sync codes after _align may have dropped all-NaN symbols
